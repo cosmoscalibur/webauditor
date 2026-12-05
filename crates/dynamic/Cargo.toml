@@ -1,0 +1,20 @@
+[package]
+name = "auditor-dynamic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auditor-model = { path = "../model" }
+auditor-net = { path = "../net" }
+auditor-html = { path = "../html" }
+auditor-browser = { path = "../browser" }
+auditor-csp = { path = "../csp" }
+auditor-policy = { path = "../policy" }
+url.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures-util = "0.3.34"
+
+[dev-dependencies]
+axum = "0.8.9"

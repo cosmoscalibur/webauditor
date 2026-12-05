@@ -1,0 +1,18 @@
+--- a/src/net/tls.rs
++++ b/src/net/tls.rs
+@@ -471,6 +471,15 @@
+             .map_err(|e| NetError::Tls(format!("failed to parse root cert: {e}")))?;
+         let _ = cert_store.add_cert(x509);
+     }
++    // SPIKE PATCH: trust extra CA certificates from a PEM bundle named by
++    // BROWSER_OXIDE_EXTRA_CA (needed behind a TLS-inspecting proxy).
++    if let Ok(path) = std::env::var("BROWSER_OXIDE_EXTRA_CA") {
++        let pem = std::fs::read(&path)
++            .map_err(|e| NetError::Tls(format!("BROWSER_OXIDE_EXTRA_CA {path}: {e}")))?;
++        for x509 in X509::stack_from_pem(&pem).map_err(|e| NetError::Tls(e.to_string()))? {
++            let _ = cert_store.add_cert(x509);
++        }
++    }
+     builder.set_cert_store(cert_store.build());
+ 
+     let connector = builder.build();

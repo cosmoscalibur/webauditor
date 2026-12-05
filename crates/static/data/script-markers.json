@@ -1,0 +1,10 @@
+[
+  {"id": "twitter-widgets", "url": "platform.twitter.com/widgets.js", "markers": ["twitter-tweet", "twitter-timeline"]},
+  {"id": "commonninja", "url": "cdn.commoninja.com", "markers": ["commonninja"]},
+  {"id": "finsweet-cmsslider", "url": "attributes-cmsslider", "markers": ["fs-cmsslider"]},
+  {"id": "debounce", "url": "cdn.debounce.io", "markers": ["type=email"]},
+  {"id": "disqus-count", "url": "disqus.com/count.js", "markers": ["disqus-comment-count", "disqus_thread"]},
+  {"id": "jquery-pjax", "url": "jquery.pjax", "markers": ["pjax(", "data-pjax", "$.pjax"]},
+  {"id": "save-url-parameters", "url": "sup-save-url-parameters", "markers": ["<form"]},
+  {"id": "webfont-loader", "url": "webfont/1.6.26/webfont.js", "markers": ["webfont.load"]}
+]
