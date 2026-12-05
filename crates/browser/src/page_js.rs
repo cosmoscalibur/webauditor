@@ -7,8 +7,29 @@ pub const INIT_SCRIPT: &str = r#"
   if (window.__auditor) return;
   const a = (window.__auditor = {
     lcp: null, lcpEl: null, clsSession: { value: 0, first: 0, last: 0 }, clsMax: 0,
-    fcp: null, longtasks: [], violations: [],
+    fcp: null, longtasks: [], violations: [], errors: [], shifts: [],
   });
+  const brief = (v) => String(v && v.message ? v.message : v).slice(0, 300);
+  const addError = (e) => { if (a.errors.length < 30) a.errors.push(e); };
+  window.addEventListener('error', (ev) => {
+    // Resource load errors are reported through the network log, not here.
+    if (ev.target && ev.target !== window) return;
+    addError({ type: 'exception', message: brief(ev.error || ev.message), source: ev.filename || null, line: ev.lineno || null });
+  });
+  window.addEventListener('unhandledrejection', (ev) => addError({ type: 'rejection', message: brief(ev.reason), source: null, line: null }));
+  for (const level of ['error']) {
+    const original = console[level];
+    console[level] = function (...args) {
+      addError({ type: 'console', message: args.map(brief).join(' ').slice(0, 300), source: null, line: null });
+      return original.apply(this, args);
+    };
+  }
+  const describe = (n) => {
+    if (!n || !n.tagName) return null;
+    let s = n.tagName.toLowerCase();
+    if (n.id) s += '#' + n.id; else if (n.classList && n.classList[0]) s += '.' + n.classList[0];
+    return s;
+  };
   const observe = (type, onEntries) => {
     try {
       new PerformanceObserver((list) => onEntries(list.getEntries())).observe({ type, buffered: true });
@@ -29,6 +50,9 @@ pub const INIT_SCRIPT: &str = r#"
   observe('layout-shift', (entries) => {
     for (const e of entries) {
       if (e.hadRecentInput) continue;
+      if (e.value >= 0.01 && a.shifts.length < 10) {
+        a.shifts.push({ value: e.value, at: e.startTime, nodes: (e.sources || []).map((s) => describe(s.node)).filter(Boolean).slice(0, 3) });
+      }
       const s = a.clsSession;
       if (s.value && e.startTime - s.last < 1000 && e.startTime - s.first < 5000) {
         s.value += e.value;
@@ -74,6 +98,15 @@ pub const INIT_SCRIPT: &str = r#"
         }
       }
     }
+    const oversized = [...document.images]
+      .filter((i) => i.complete && i.naturalWidth > 0)
+      .map((i) => {
+        const w = i.getBoundingClientRect().width * (window.devicePixelRatio || 1);
+        return { src: (i.currentSrc || i.src || '').slice(0, 200), natural: i.naturalWidth, naturalH: i.naturalHeight, rendered: Math.round(w), w };
+      })
+      .filter((i) => i.w >= 16 && i.natural / i.w > 2 && i.natural * i.naturalH - i.w * (i.w * i.naturalH / i.natural) > 200000)
+      .map(({ w, ...rest }) => rest)
+      .slice(0, 20);
     const preloads = [...document.querySelectorAll('link[rel~=preload]')]
       .map((l) => ({ href: l.href, as: l.getAttribute('as') }));
     const meta = [...document.querySelectorAll('meta[http-equiv]')]
@@ -89,7 +122,7 @@ pub const INIT_SCRIPT: &str = r#"
       fcp: a.fcp, lcp: a.lcp, lcpEl: a.lcpEl, cls: a.clsMax, tbt,
       resources, imagesWithoutDimensions: noDims, renderBlockingScripts: blockingScripts,
       fonts: { total: fontFaces, withoutDisplay: fontNoDisplay, skippedSheets: skipped },
-      preloads, meta, violations: a.violations,
+      preloads, meta, violations: a.violations, errors: a.errors, shifts: a.shifts, oversized,
     });
   };
 })();

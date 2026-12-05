@@ -6,6 +6,8 @@ use quick_xml::{Reader, events::Event};
 pub struct Loc {
     pub url: String,
     pub line: u64,
+    /// `<lastmod>` of the same `<url>` or `<sitemap>` entry, as written.
+    pub lastmod: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,7 +31,11 @@ pub fn parse(xml: &str) -> Result<Sitemap, String> {
     let mut reader = Reader::from_str(xml);
     let mut root: Option<String> = None;
     let mut in_loc = false;
+    let mut in_lastmod = false;
     let mut text = String::new();
+    let mut lastmod_text = String::new();
+    let mut lastmod: Option<String> = None;
+    let mut entry_start = 0;
     let mut locs = Vec::new();
     loop {
         match reader
@@ -44,10 +50,19 @@ pub fn parse(xml: &str) -> Result<Sitemap, String> {
                 if name == "loc" {
                     in_loc = true;
                     text.clear();
+                } else if name == "lastmod" {
+                    in_lastmod = true;
+                    lastmod_text.clear();
+                } else if name == "url" || name == "sitemap" {
+                    entry_start = locs.len();
+                    lastmod = None;
                 }
             }
             Event::Text(t) if in_loc => {
                 text.push_str(&t.xml10_content());
+            }
+            Event::Text(t) if in_lastmod => {
+                lastmod_text.push_str(&t.xml10_content());
             }
             Event::GeneralRef(r) if in_loc => {
                 if let Some(c) = r
@@ -76,9 +91,19 @@ pub fn parse(xml: &str) -> Result<Sitemap, String> {
                     let url = text.trim().to_string();
                     if !url.is_empty() {
                         let line = line_at(xml, reader.buffer_position() as usize);
-                        locs.push(Loc { url, line });
+                        locs.push(Loc {
+                            url,
+                            line,
+                            lastmod: None,
+                        });
                     }
-                }
+                } else if e.local_name().as_ref() == "lastmod" && in_lastmod {
+                    in_lastmod = false;
+                    lastmod = Some(lastmod_text.trim().to_string()).filter(|l| !l.is_empty());
+                } else if matches!(e.local_name().as_ref(), "url" | "sitemap")
+                    && let (Some(l), true) = (lastmod.take(), locs.len() > entry_start) {
+                        locs[entry_start].lastmod = Some(l);
+                    }
             }
             Event::Eof => break,
             _ => {}
@@ -107,11 +132,13 @@ mod tests {
             vec![
                 Loc {
                     url: "https://example.org/a?x=1&y=2".into(),
-                    line: 3
+                    line: 3,
+                    lastmod: None
                 },
                 Loc {
                     url: "https://example.org/b".into(),
-                    line: 5
+                    line: 5,
+                    lastmod: None
                 },
             ]
         );
@@ -124,7 +151,8 @@ mod tests {
             parse(xml).unwrap(),
             Sitemap::Index(vec![Loc {
                 url: "https://example.org/s1.xml".into(),
-                line: 1
+                line: 1,
+                lastmod: None
             }])
         );
     }

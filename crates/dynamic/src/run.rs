@@ -26,7 +26,7 @@ use url::Url;
 use crate::{
     a11y,
     common::{finding, page_occurrence},
-    csp, perf,
+    csp, health, perf,
     sampling::{self, SampleMode, Selection, Stratum},
 };
 
@@ -37,6 +37,10 @@ pub struct DynamicConfig {
     pub perf: bool,
     pub csp: bool,
     pub a11y: bool,
+    /// Runtime health: script errors, failed subresources, oversized images, unused code.
+    pub health: bool,
+    /// Browsers inspecting pages at the same time (performance runs are always serial).
+    pub browsers: usize,
     pub profile: Profile,
     /// Performance runs per page; the report carries the median.
     pub runs: usize,
@@ -58,6 +62,8 @@ impl DynamicConfig {
             perf: true,
             csp: true,
             a11y: true,
+            health: true,
+            browsers: std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4)),
             profile: Profile::Mobile,
             runs: 3,
             candidate_csp: None,
@@ -70,11 +76,16 @@ impl DynamicConfig {
     }
 
     fn modules(&self) -> Vec<String> {
-        [(self.perf, "perf"), (self.csp, "csp"), (self.a11y, "a11y")]
-            .into_iter()
-            .filter(|(on, _)| *on)
-            .map(|(_, name)| name.to_string())
-            .collect()
+        [
+            (self.perf, "perf"),
+            (self.csp, "csp"),
+            (self.a11y, "a11y"),
+            (self.health, "health"),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| name.to_string())
+        .collect()
     }
 }
 
@@ -213,138 +224,275 @@ fn usable(c: &auditor_browser::PageCapture) -> Result<(), String> {
     }
 }
 
-async fn audit_page(
+/// What is known about one page while its phases run.
+struct Partial {
+    page: DynamicPage,
+    findings: Vec<Finding>,
+    observation: Option<Observation>,
+    failures: Vec<String>,
+}
+
+impl Partial {
+    fn new(sel: &Selection) -> Partial {
+        Partial {
+            page: DynamicPage {
+                url: sel.url.to_string(),
+                stratum: sel.stratum.clone(),
+                selected_as: sel.selected_as.to_string(),
+                ..Default::default()
+            },
+            findings: Vec::new(),
+            observation: None,
+            failures: Vec::new(),
+        }
+    }
+
+    fn finish(mut self) -> PageOutcome {
+        if self.page.performance.is_none() && !self.page.inspected {
+            let url = self.page.url.clone();
+            let why = self
+                .failures
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "nothing was captured".into());
+            self.findings.push(finding(
+                "page-not-captured",
+                Severity::Warning,
+                &url,
+                format!("The browser could not audit the page: {why}"),
+                None,
+                vec![page_occurrence(&url, "document")],
+                json!({ "errors": self.failures }),
+            ));
+        }
+        self.page.errors = self.failures;
+        PageOutcome {
+            page: self.page,
+            findings: self.findings,
+            observation: self.observation,
+        }
+    }
+}
+
+/// Browsers that inspect pages at the same time. Performance runs never share
+/// the machine: they all happen first, one at a time, on the first browser.
+struct Pool {
+    drivers: Vec<ChromiumDriver>,
+    free: std::sync::Mutex<Vec<usize>>,
+    slots: tokio::sync::Semaphore,
+}
+
+impl Pool {
+    fn new(cfg: &DynamicConfig) -> Pool {
+        let n = cfg.browsers.max(1);
+        Pool {
+            drivers: (0..n)
+                .map(|_| ChromiumDriver::new(cfg.browser.clone()))
+                .collect(),
+            free: std::sync::Mutex::new((0..n).rev().collect()),
+            slots: tokio::sync::Semaphore::new(n),
+        }
+    }
+
+    async fn inspect<T>(&self, f: impl AsyncFnOnce(&ChromiumDriver) -> T) -> T {
+        let _permit = self
+            .slots
+            .acquire()
+            .await
+            .expect("semaphore is never closed");
+        let i = self
+            .free
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("a slot guards a free driver");
+        let out = f(&self.drivers[i]).await;
+        self.free.lock().unwrap().push(i);
+        out
+    }
+
+    fn note(&self) -> Option<String> {
+        self.drivers.iter().find_map(ChromiumDriver::note)
+    }
+
+    fn version(&self) -> Option<String> {
+        self.drivers
+            .iter()
+            .find_map(ChromiumDriver::browser_version)
+    }
+}
+
+/// Lab performance of one page: runs one after another, stopping at two when they agree.
+async fn perf_phase(
     driver: &ChromiumDriver,
     cfg: &DynamicConfig,
     sel: &Selection,
-) -> Result<PageOutcome, String> {
+    p: &mut Partial,
+) -> Result<(), String> {
     let url = sel.url.as_str();
-    let mut page = DynamicPage {
-        url: url.to_string(),
-        stratum: sel.stratum.clone(),
-        selected_as: sel.selected_as.to_string(),
-        ..Default::default()
-    };
-    let mut findings = Vec::new();
-    let mut observation = None;
-    let mut failures: Vec<String> = Vec::new();
-
-    if cfg.perf {
-        let mut runs: Vec<(PerfRun, auditor_browser::PageCapture)> = Vec::new();
-        for _ in 0..cfg.runs.max(1) {
-            let capture = driver
-                .capture(CaptureRequest {
-                    url: sel.url.clone(),
-                    kind: CaptureKind::Performance(cfg.profile),
-                    timeout: cfg.capture_timeout,
-                    quiet: Duration::from_millis(1000),
-                })
-                .await?;
-            match usable(&capture) {
-                Ok(()) => {
-                    if let Some(run) = perf::run_from_capture(&capture) {
-                        page.status = capture.status;
-                        page.final_url = capture.final_url.as_ref().map(Url::to_string);
-                        runs.push((run, capture));
-                    }
-                }
-                Err(e) => failures.push(e),
-            }
+    let mut runs: Vec<(PerfRun, auditor_browser::PageCapture)> = Vec::new();
+    for attempt in 0..cfg.runs.max(1) {
+        if attempt == 2 && perf::stable(&runs.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>()) {
+            break;
         }
-        if !runs.is_empty() {
-            let metrics: Vec<PerfRun> = runs.iter().map(|(r, _)| r.clone()).collect();
-            let rep = perf::representative(&metrics);
-            let rep_page = runs[rep].1.page.clone().unwrap_or_default();
-            let lcp = perf::lcp_element(&rep_page);
-            let performance = PagePerformance {
-                profile: cfg.profile.as_str().to_string(),
-                data: "lab".into(),
-                median: PerfRun::median_of(&metrics),
-                runs: metrics,
-                waterfall: perf::waterfall(&rep_page),
-                lcp_element: lcp.clone(),
-            };
-            findings.extend(perf::metric_findings(url, &performance));
-            findings.extend(perf::dom_findings(url, &rep_page, lcp.as_ref()));
-            page.performance = Some(performance);
-        }
-    }
-
-    if cfg.csp || cfg.a11y {
-        let candidate = if cfg.csp {
-            cfg.candidate_csp.clone()
-        } else {
-            None
-        };
         let capture = driver
             .capture(CaptureRequest {
                 url: sel.url.clone(),
-                kind: CaptureKind::Inspect {
-                    axe: cfg.a11y,
-                    candidate_csp: candidate.clone(),
-                },
+                kind: CaptureKind::Performance(cfg.profile),
                 timeout: cfg.capture_timeout,
-                quiet: Duration::from_millis(1500),
+                quiet: Duration::from_millis(1000),
             })
             .await?;
         match usable(&capture) {
-            Err(e) => failures.push(e),
             Ok(()) => {
-                page.status = capture.status;
-                page.final_url = capture.final_url.as_ref().map(Url::to_string);
-                findings.extend(perf::network_findings(
-                    url,
-                    capture.final_url.as_ref(),
-                    &capture.resources,
-                ));
-                if cfg.csp {
-                    let page_csp = csp::page_csp(&capture, candidate.as_deref());
-                    findings.extend(csp::page_findings(url, &page_csp));
-                    observation = Some(Observation {
-                        final_url: capture.final_url.clone().unwrap_or_else(|| sel.url.clone()),
-                        enforced_policy: (!page_csp.enforced.is_empty())
-                            .then(|| page_csp.enforced.join("; ")),
-                        resources: capture
-                            .resources
-                            .iter()
-                            .filter_map(|r| {
-                                Some((ResourceKind::from_cdp(&r.kind), Url::parse(&r.url).ok()?))
-                            })
-                            .collect(),
-                        violations: page_csp.violations.clone(),
-                        raw_resources: capture.resources.clone(),
-                    });
-                    page.csp = Some(page_csp);
+                if let Some(run) = perf::run_from_capture(&capture) {
+                    p.page.status = capture.status;
+                    p.page.final_url = capture.final_url.as_ref().map(Url::to_string);
+                    runs.push((run, capture));
                 }
-                if let Some(axe) = &capture.axe {
-                    page.a11y = Some(a11y::summary(axe));
-                    findings.extend(a11y::findings(url, axe));
-                }
+            }
+            Err(e) => p.failures.push(e),
+        }
+    }
+    if !runs.is_empty() {
+        let metrics: Vec<PerfRun> = runs.iter().map(|(r, _)| r.clone()).collect();
+        let rep = perf::representative(&metrics);
+        let rep_page = runs[rep].1.page.clone().unwrap_or_default();
+        let lcp = perf::lcp_element(&rep_page);
+        let performance = PagePerformance {
+            profile: cfg.profile.as_str().to_string(),
+            data: "lab".into(),
+            median: PerfRun::median_of(&metrics),
+            runs: metrics,
+            waterfall: perf::waterfall(&rep_page),
+            lcp_element: lcp.clone(),
+        };
+        p.findings.extend(perf::metric_findings(url, &performance));
+        p.findings
+            .extend(perf::dom_findings(url, &rep_page, lcp.as_ref()));
+        p.page.performance = Some(performance);
+    }
+    Ok(())
+}
+
+/// One unthrottled load for resources, CSP, accessibility and runtime health.
+async fn inspect_phase(
+    driver: &ChromiumDriver,
+    cfg: &DynamicConfig,
+    sel: &Selection,
+    mut p: Partial,
+) -> Result<Partial, String> {
+    let url = sel.url.as_str();
+    let candidate = if cfg.csp {
+        cfg.candidate_csp.clone()
+    } else {
+        None
+    };
+    let capture = driver
+        .capture(CaptureRequest {
+            url: sel.url.clone(),
+            kind: CaptureKind::Inspect {
+                axe: cfg.a11y,
+                candidate_csp: candidate.clone(),
+            },
+            timeout: cfg.capture_timeout,
+            quiet: Duration::from_millis(1500),
+        })
+        .await?;
+    match usable(&capture) {
+        Err(e) => p.failures.push(e),
+        Ok(()) => {
+            p.page.inspected = true;
+            p.page.status = capture.status;
+            p.page.final_url = capture.final_url.as_ref().map(Url::to_string);
+            p.findings.extend(perf::network_findings(
+                url,
+                capture.final_url.as_ref(),
+                &capture.resources,
+            ));
+            if cfg.csp {
+                let page_csp = csp::page_csp(&capture, candidate.as_deref());
+                p.findings.extend(csp::page_findings(url, &page_csp));
+                p.observation = Some(Observation {
+                    final_url: capture.final_url.clone().unwrap_or_else(|| sel.url.clone()),
+                    enforced_policy: (!page_csp.enforced.is_empty())
+                        .then(|| page_csp.enforced.join("; ")),
+                    resources: capture
+                        .resources
+                        .iter()
+                        .filter_map(|r| {
+                            Some((ResourceKind::from_cdp(&r.kind), Url::parse(&r.url).ok()?))
+                        })
+                        .collect(),
+                    violations: page_csp.violations.clone(),
+                    raw_resources: capture.resources.clone(),
+                });
+                p.page.csp = Some(page_csp);
+            }
+            if let Some(axe) = &capture.axe {
+                p.page.a11y = Some(a11y::summary(axe));
+                p.findings.extend(a11y::findings(url, axe));
+            }
+            if cfg.health {
+                p.findings.extend(health::findings(url, &capture));
             }
         }
     }
+    Ok(p)
+}
 
-    if page.performance.is_none() && page.csp.is_none() && page.a11y.is_none() {
-        let why = failures
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "nothing was captured".into());
-        findings.push(finding(
-            "page-not-captured",
-            Severity::Warning,
-            url,
-            format!("The browser could not audit the page: {why}"),
-            None,
-            vec![page_occurrence(url, "document")],
-            json!({ "errors": failures }),
-        ));
+/// Audits a batch: every performance run first and alone, then the
+/// inspection loads on as many browsers as the pool has.
+async fn process_batch(
+    pool: &Pool,
+    cfg: &DynamicConfig,
+    batch: Vec<Selection>,
+    first_index: usize,
+    total: usize,
+) -> Result<Vec<PageOutcome>, String> {
+    let fail = |e: String| pool.note().unwrap_or(e);
+    let mut partials: Vec<Partial> = batch.iter().map(Partial::new).collect();
+    if cfg.perf {
+        for (i, sel) in batch.iter().enumerate() {
+            say(
+                &cfg.progress,
+                format!("performance {}/{total}: {}", first_index + i + 1, sel.url),
+            );
+            perf_phase(&pool.drivers[0], cfg, sel, &mut partials[i])
+                .await
+                .map_err(fail)?;
+        }
     }
-    page.errors = failures;
-    Ok(PageOutcome {
-        page,
-        findings,
-        observation,
-    })
+    if cfg.csp || cfg.a11y || cfg.health {
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<Result<(usize, Partial), String>> =
+            stream::iter(partials.into_iter().enumerate())
+                .map(|(i, p)| {
+                    let sel = &batch[i];
+                    let done = &done;
+                    async move {
+                        let p = pool
+                            .inspect(async |d| inspect_phase(d, cfg, sel, p).await)
+                            .await?;
+                        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        say(
+                            &cfg.progress,
+                            format!("inspection {}/{}: {}", first_index + n, total, sel.url),
+                        );
+                        Ok((i, p))
+                    }
+                })
+                .buffer_unordered(pool.drivers.len())
+                .collect()
+                .await;
+        let mut ordered: Vec<Option<Partial>> = (0..batch.len()).map(|_| None).collect();
+        for r in results {
+            let (i, p) = r.map_err(fail)?;
+            ordered[i] = Some(p);
+        }
+        partials = ordered.into_iter().flatten().collect();
+    }
+    Ok(partials.into_iter().map(Partial::finish).collect())
 }
 
 pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
@@ -385,59 +533,56 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
         ),
     );
 
-    let driver = ChromiumDriver::new(cfg.browser.clone());
+    let pool = Pool::new(&cfg);
     let mut outcomes: Vec<PageOutcome> = Vec::new();
     let mut expanded_strata: HashSet<String> = HashSet::new();
-    let mut queue: Vec<Selection> = std::mem::take(&mut selected);
     let mut done: HashSet<String> = HashSet::new();
-    let total_first_round = queue.len();
-    let mut index = 0;
-    while index < queue.len() {
-        let sel = queue[index].clone();
-        index += 1;
-        if !done.insert(sel.url.to_string()) {
-            continue;
+    let mut queue: Vec<Selection> = std::mem::take(&mut selected);
+    let mut round = 0;
+    loop {
+        let batch: Vec<Selection> = queue
+            .drain(..)
+            .filter(|s| done.insert(s.url.to_string()))
+            .collect();
+        if batch.is_empty() {
+            break;
         }
-        say(
-            &cfg.progress,
-            format!("page {index}/{}: {}", queue.len(), sel.url),
-        );
-        let outcome = audit_page(&driver, &cfg, &sel)
-            .await
-            .map_err(|e| driver.note().unwrap_or(e))?;
-        // One round of expansion, once the first round is done.
-        if index == total_first_round {
-            let all: Vec<&PageOutcome> = outcomes.iter().chain(std::iter::once(&outcome)).collect();
-            let taken: HashSet<String> = done.clone();
-            for s in &strata {
-                let sampled: Vec<&PageOutcome> = all
-                    .iter()
-                    .copied()
-                    .filter(|o| o.page.stratum == s.key)
-                    .collect();
-                let per_page: Vec<Vec<&Finding>> = sampled
-                    .iter()
-                    .map(|o| o.findings.iter().collect())
-                    .collect();
-                if inconsistent_serious(&per_page) && expanded_strata.insert(s.key.clone()) {
-                    let more = sampling::expansion(s, &taken);
-                    if !more.is_empty() {
-                        say(
-                            &cfg.progress,
-                            format!(
-                                "stratum {} has page-specific serious findings: auditing {} more pages",
-                                s.key,
-                                more.len()
-                            ),
-                        );
-                    }
-                    queue.extend(more);
+        let total = outcomes.len() + batch.len();
+        let first_index = outcomes.len();
+        outcomes.extend(process_batch(&pool, &cfg, batch, first_index, total).await?);
+        // One round of expansion, after the first one.
+        if round > 0 {
+            break;
+        }
+        round += 1;
+        let all: Vec<&PageOutcome> = outcomes.iter().collect();
+        for s in &strata {
+            let sampled: Vec<&PageOutcome> = all
+                .iter()
+                .copied()
+                .filter(|o| o.page.stratum == s.key)
+                .collect();
+            let per_page: Vec<Vec<&Finding>> = sampled
+                .iter()
+                .map(|o| o.findings.iter().collect())
+                .collect();
+            if inconsistent_serious(&per_page) && expanded_strata.insert(s.key.clone()) {
+                let more = sampling::expansion(s, &done);
+                if !more.is_empty() {
+                    say(
+                        &cfg.progress,
+                        format!(
+                            "stratum {} has page-specific serious findings: auditing {} more pages",
+                            s.key,
+                            more.len()
+                        ),
+                    );
                 }
+                queue.extend(more);
             }
         }
-        outcomes.push(outcome);
     }
-    let browser_version = driver.browser_version().unwrap_or_else(|| "unknown".into());
+    let browser_version = pool.version().unwrap_or_else(|| "unknown".into());
 
     // Report-level analyses.
     let mut inventory = csp::Inventory::default();
@@ -481,7 +626,7 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
         pages_requested: pages.len(),
         pages_captured: pages
             .iter()
-            .filter(|p| p.performance.is_some() || p.csp.is_some() || p.a11y.is_some())
+            .filter(|p| p.performance.is_some() || p.inspected)
             .count(),
         ..Default::default()
     };

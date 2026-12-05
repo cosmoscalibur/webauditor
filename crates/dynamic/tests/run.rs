@@ -55,6 +55,9 @@ async fn handle(req: Request) -> Response {
                 )))
                 .unwrap()
         }
+        "/health" => html(
+            "<!doctype html><html lang=\"en\"><head><title>H</title></head><body><main><h1>H</h1><script>console.error('widget failed');</script><script>notDefinedAnywhere();</script><script src=\"/missing.js\"></script></main></body></html>".to_string(),
+        ),
         "/app.js" => Response::builder()
             .header(header::CONTENT_TYPE, "application/javascript")
             .body(Body::from("window.app = 1;"))
@@ -112,7 +115,7 @@ async fn audits_sampled_pages_with_all_modules() {
     let Some(cfg) = config(&base) else { return };
     let report = run(cfg).await.unwrap();
 
-    assert_eq!(report.modules, vec!["perf", "csp", "a11y"]);
+    assert_eq!(report.modules, vec!["perf", "csp", "a11y", "health"]);
     assert!(report.browser.contains("Chrome"), "{}", report.browser);
 
     // Strata: blog posts share a template; the shop page is another; /gone is a 404.
@@ -229,6 +232,7 @@ async fn modules_can_be_selected_and_a_candidate_policy_is_evaluated() {
     cfg.sample = SampleMode::Pages(1);
     cfg.perf = false;
     cfg.a11y = false;
+    cfg.health = false;
     cfg.candidate_csp = Some("script-src 'none'".into());
     let report = run(cfg).await.unwrap();
     assert_eq!(report.modules, vec!["csp"]);
@@ -244,4 +248,37 @@ async fn modules_can_be_selected_and_a_candidate_policy_is_evaluated() {
         "a candidate policy is under evaluation"
     );
     assert!(by_rule(&report, "a11y-image-alt").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_reports_script_errors_and_failed_subresources() {
+    let base = serve().await;
+    let Some(mut cfg) = config(&base) else { return };
+    cfg.sitemaps.clear();
+    cfg.urls = vec![base.join("/health").unwrap()];
+    cfg.sample = SampleMode::Pages(1);
+    cfg.perf = false;
+    cfg.csp = false;
+    cfg.a11y = false;
+    let report = run(cfg).await.unwrap();
+    assert_eq!(report.modules, vec!["health"]);
+    assert_eq!(report.summary.pages_captured, 1);
+    let exc = by_rule(&report, "runtime-js-exception");
+    assert_eq!(exc.len(), 1, "{:#?}", report.findings);
+    assert!(
+        exc[0].message.contains("notDefinedAnywhere"),
+        "{}",
+        exc[0].message
+    );
+    assert_eq!(by_rule(&report, "runtime-console-error").len(), 1);
+    let sub = by_rule(&report, "runtime-subresource-error");
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0].severity, Severity::High);
+    assert!(
+        sub[0].occurrences[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("/missing.js")
+    );
 }

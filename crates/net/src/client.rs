@@ -227,9 +227,22 @@ impl HttpClient {
         url: &Url,
         body_cap: Option<usize>,
     ) -> Result<Response, TransportError> {
-        let mut resp = self
-            .inner
-            .request(method, url.clone())
+        self.send_with(method, url, body_cap, &[]).await
+    }
+
+    /// Like `send`, with extra request headers (conditional requests).
+    pub async fn send_with(
+        &self,
+        method: Method,
+        url: &Url,
+        body_cap: Option<usize>,
+        extra: &[(String, String)],
+    ) -> Result<Response, TransportError> {
+        let mut request = self.inner.request(method, url.clone());
+        for (name, value) in extra {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let mut resp = request
             .send()
             .await
             .map_err(|e| TransportError::from_reqwest(&e))?;

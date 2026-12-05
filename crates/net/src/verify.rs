@@ -17,6 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use url::Url;
 
 use crate::{
+    cache::{Entry, MAX_TRUST_SECS, PageCache, now, parse_lastmod},
     classify::{Outcome, classify_error, classify_status, is_redirect},
     client::{HttpClient, Response, TransportError},
 };
@@ -75,6 +76,8 @@ struct Walk {
     content_type: Option<String>,
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
+    /// The first request was conditional and the server answered 304.
+    not_modified: bool,
 }
 
 pub struct PageFetch {
@@ -153,6 +156,7 @@ impl Verifier {
         method: Method,
         url: &Url,
         body_cap: Option<usize>,
+        extra: &[(String, String)],
     ) -> Result<Response, TransportError> {
         if let Some(budget) = self.cfg.request_budget {
             if self.requests.fetch_add(1, Ordering::Relaxed) >= budget {
@@ -174,7 +178,7 @@ impl Verifier {
             }
             *last = Some(Instant::now());
         }
-        self.client.send(method, url, body_cap).await
+        self.client.send_with(method, url, body_cap, extra).await
     }
 
     /// One request with retries on timeout, 429 and 5xx.
@@ -183,11 +187,12 @@ impl Verifier {
         method: Method,
         url: &Url,
         body_cap: Option<usize>,
+        extra: &[(String, String)],
         attempts: &mut Vec<Attempt>,
     ) -> Result<Response, TransportError> {
         let mut tries = 0;
         loop {
-            let res = self.send_once(method.clone(), url, body_cap).await;
+            let res = self.send_once(method.clone(), url, body_cap, extra).await;
             attempts.push(Attempt {
                 method: method.to_string(),
                 url: url.to_string(),
@@ -218,12 +223,16 @@ impl Verifier {
         &self,
         url: &Url,
         mode: Mode,
+        extra: &[(String, String)],
         attempts: &mut Vec<Attempt>,
     ) -> Result<Response, TransportError> {
         match mode {
-            Mode::Get(cap) => self.request(Method::GET, url, Some(cap), attempts).await,
+            Mode::Get(cap) => {
+                self.request(Method::GET, url, Some(cap), extra, attempts)
+                    .await
+            }
             Mode::Head => {
-                let res = self.request(Method::HEAD, url, None, attempts).await;
+                let res = self.request(Method::HEAD, url, None, &[], attempts).await;
                 // Many servers reject HEAD; this is a method fallback.
                 let fallback = match &res {
                     Ok(r) => matches!(r.status, 403 | 405 | 501),
@@ -231,7 +240,7 @@ impl Verifier {
                     Err(_) => false,
                 };
                 if fallback {
-                    self.request(Method::GET, url, None, attempts).await
+                    self.request(Method::GET, url, None, &[], attempts).await
                 } else {
                     res
                 }
@@ -239,7 +248,8 @@ impl Verifier {
         }
     }
 
-    async fn walk(&self, start: &Url, mode: Mode) -> Walk {
+    /// `extra` headers go on the first request only.
+    async fn walk(&self, start: &Url, mode: Mode, extra: &[(String, String)]) -> Walk {
         let mut walk = Walk {
             attempts: Vec::new(),
             chain: Vec::new(),
@@ -249,6 +259,7 @@ impl Verifier {
             content_type: None,
             headers: Vec::new(),
             body: None,
+            not_modified: false,
         };
         let mut seen = HashSet::new();
         let mut current = start.clone();
@@ -258,7 +269,11 @@ impl Verifier {
                 walk.outcome = Outcome::Broken("redirect-loop".into());
                 return walk;
             }
-            let res = self.exchange(&current, mode, &mut walk.attempts).await;
+            let first = current == *start;
+            let extra_now: &[(String, String)] = if first { extra } else { &[] };
+            let res = self
+                .exchange(&current, mode, extra_now, &mut walk.attempts)
+                .await;
             let resp = match res {
                 Ok(r) => r,
                 Err(e) => {
@@ -266,6 +281,12 @@ impl Verifier {
                     return walk;
                 }
             };
+            if resp.status == 304 && !extra_now.is_empty() {
+                walk.outcome = Outcome::Ok;
+                walk.status = Some(304);
+                walk.not_modified = true;
+                return walk;
+            }
             if !is_redirect(resp.status) {
                 walk.outcome = classify_status(resp.status);
                 walk.status = Some(resp.status);
@@ -340,7 +361,7 @@ impl Verifier {
                 reason: None,
             };
         }
-        let walk = self.walk(url, Mode::Head).await;
+        let walk = self.walk(url, Mode::Head, &[]).await;
         let (record, _, _) = self.record(url, walk);
         if external {
             match record.verdict {
@@ -355,7 +376,62 @@ impl Verifier {
 
     /// Fetches a page (GET) and returns its body when it is HTML.
     pub async fn fetch_page(&self, url: &Url, max_body: usize) -> PageFetch {
-        let walk = self.walk(url, Mode::Get(max_body)).await;
+        self.fetch_page_cached(url, max_body, None, None).await
+    }
+
+    /// `fetch_page` through a page cache. `lastmod` is the sitemap's value for the URL.
+    pub async fn fetch_page_cached(
+        &self,
+        url: &Url,
+        max_body: usize,
+        cache: Option<&PageCache>,
+        lastmod: Option<&str>,
+    ) -> PageFetch {
+        let entry = cache.and_then(|c| c.get(url));
+        let from_entry = |e: &Entry| PageFetch {
+            record: LinkRecord {
+                url: url.to_string(),
+                verdict: Verdict::Ok,
+                subtype: None,
+                status: Some(200),
+                final_url: None,
+                chain: Vec::new(),
+                attempts: Vec::new(),
+                reason: None,
+            },
+            final_url: url.clone(),
+            headers: e.headers.clone(),
+            body: Some(e.body.clone()),
+        };
+        let mut conditional: Vec<(String, String)> = Vec::new();
+        if let (Some(c), Some(e)) = (cache, &entry) {
+            let current = lastmod
+                .and_then(parse_lastmod)
+                .is_some_and(|lm| lm <= e.fetched_at);
+            if current && now().saturating_sub(e.fetched_at) <= MAX_TRUST_SECS {
+                c.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                return from_entry(e);
+            }
+            if let Some(tag) = &e.etag {
+                conditional.push(("if-none-match".into(), tag.clone()));
+            }
+            if let Some(date) = &e.last_modified {
+                conditional.push(("if-modified-since".into(), date.clone()));
+            }
+        }
+        let walk = self.walk(url, Mode::Get(max_body), &conditional).await;
+        if walk.not_modified
+            && let (Some(c), Some(e)) = (cache, entry) {
+                c.stats.revalidated.fetch_add(1, Ordering::Relaxed);
+                c.put(
+                    url,
+                    &Entry {
+                        fetched_at: now(),
+                        ..e.clone()
+                    },
+                );
+                return from_entry(&e);
+            }
         let final_url = walk.final_url.clone();
         let ok = walk.outcome == Outcome::Ok;
         let headers = walk.headers.clone();
@@ -365,6 +441,23 @@ impl Verifier {
         } else {
             None
         };
+        if let (Some(c), Some(body)) = (cache, &body) {
+            c.stats.fetched.fetch_add(1, Ordering::Relaxed);
+            if record.chain.is_empty() {
+                let header = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+                c.put(
+                    url,
+                    &Entry {
+                        url: url.to_string(),
+                        etag: header("etag"),
+                        last_modified: header("last-modified"),
+                        fetched_at: now(),
+                        headers: headers.clone(),
+                        body: body.clone(),
+                    },
+                );
+            }
+        }
         PageFetch {
             record,
             final_url,
@@ -375,7 +468,7 @@ impl Verifier {
 
     /// Fetches a text resource (sitemap, robots.txt).
     pub async fn fetch_text(&self, url: &Url, max_body: usize) -> (LinkRecord, Option<String>) {
-        let walk = self.walk(url, Mode::Get(max_body)).await;
+        let walk = self.walk(url, Mode::Get(max_body), &[]).await;
         let ok = walk.outcome == Outcome::Ok;
         let (record, body, _) = self.record(url, walk);
         let text = if ok {

@@ -47,6 +47,20 @@ async fn handle(req: Request) -> Response {
                 ))
                 .unwrap()
         }
+        "/coverage" => page(
+            r#"<!doctype html><html><head><title>c</title><link rel="stylesheet" href="/c.css"><script src="/c.js"></script></head><body><p class="used">x</p></body></html>"#,
+        ),
+        "/c.css" => Response::builder()
+            .header(header::CONTENT_TYPE, "text/css")
+            .body(Body::from(".used{color:red}.never-matches-anything{color:blue;margin:1px 2px 3px 4px}.also-unused{padding:10px}"))
+            .unwrap(),
+        "/c.js" => Response::builder()
+            .header(header::CONTENT_TYPE, "application/javascript")
+            .body(Body::from(format!(
+                "function used(){{return 1}} used(); function never(){{{}}}",
+                "var a = 1; ".repeat(200)
+            )))
+            .unwrap(),
         "/blocking.js" => Response::builder()
             .header(header::CONTENT_TYPE, "application/javascript")
             .body(Body::from("window.__blocking = 1;"))
@@ -261,4 +275,40 @@ async fn axe_reports_accessibility_violations() {
     for expected in ["image-alt", "button-name", "html-has-lang"] {
         assert!(ids.contains(&expected.to_string()), "{ids:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspection_measures_unused_script_and_style_bytes() {
+    let Some(driver) = driver() else { return };
+    let base = serve().await;
+    let capture = driver
+        .capture(request(
+            base.join("/coverage").unwrap(),
+            CaptureKind::Inspect {
+                axe: false,
+                candidate_csp: None,
+            },
+        ))
+        .await
+        .unwrap();
+    let cov = capture.coverage.expect("coverage was measured");
+    let js = cov["js"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().ends_with("/c.js"))
+        .expect("script coverage");
+    assert!(js["unused"].as_u64().unwrap() > 1500, "{js}");
+    assert!(js["unused"].as_u64().unwrap() < js["total"].as_u64().unwrap());
+    let css = cov["css"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"].as_str().unwrap().ends_with("/c.css"))
+        .expect("style coverage");
+    assert!(
+        css["unused"].as_u64().unwrap() > 0
+            && css["unused"].as_u64().unwrap() < css["total"].as_u64().unwrap(),
+        "{css}"
+    );
 }

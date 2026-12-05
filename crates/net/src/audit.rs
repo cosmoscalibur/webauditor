@@ -69,6 +69,8 @@ pub struct AuditConfig {
     /// Verify the URLs referenced by the pages. When false only pages are
     /// fetched (for analyzers on their own).
     pub verify_links: bool,
+    /// Reuse pages from earlier runs (see `cache`).
+    pub cache: Option<Arc<crate::cache::PageCache>>,
 }
 
 impl AuditConfig {
@@ -87,6 +89,7 @@ impl AuditConfig {
             progress: None,
             analyzers: Vec::new(),
             verify_links: true,
+            cache: None,
         }
     }
 }
@@ -233,6 +236,7 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
 
     let mut records: BTreeMap<String, LinkRecord> = BTreeMap::new();
     let mut col = Collector::default();
+    let mut lastmods: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     // robots.txt of every scope origin.
     let mut robots: HashMap<String, Robot> = HashMap::new();
@@ -321,6 +325,9 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
             match normalize(&loc.url).filter(|u| matches!(u.scheme(), "http" | "https")) {
                 None => col.invalid.entry(loc.url).or_default().push(occ),
                 Some(u) => {
+                    if let (false, Some(lm)) = (is_index, &loc.lastmod) {
+                        lastmods.insert(u.to_string(), lm.clone());
+                    }
                     col.add(
                         u.clone(),
                         Ref {
@@ -396,8 +403,12 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
         .map(|u| {
             let v = &verifier;
             let (progress, done, analyzers) = (&cfg.progress, &page_done, &cfg.analyzers);
+            let (cache, lastmod) = (
+                cfg.cache.as_deref(),
+                lastmods.get(u.as_str()).map(String::as_str),
+            );
             async move {
-                let page = v.fetch_page(&u, max_body).await;
+                let page = v.fetch_page_cached(&u, max_body, cache, lastmod).await;
                 let extraction = page.body.as_deref().map(extract);
                 let mut findings = Vec::new();
                 if let (Some(body), Some(extraction)) = (page.body.as_deref(), &extraction) {
@@ -664,6 +675,9 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
         if let Some(data) = data {
             modules.insert(analyzer.name().to_string(), data);
         }
+    }
+    if let Some(cache) = &cfg.cache {
+        modules.insert("cache".to_string(), cache.summary());
     }
     for (raw, occs) in &col.invalid {
         findings.push(finding(

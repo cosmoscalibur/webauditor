@@ -95,6 +95,9 @@ pub struct DynamicPage {
     pub performance: Option<PagePerformance>,
     pub csp: Option<PageCsp>,
     pub a11y: Option<PageA11y>,
+    /// The inspection load (CSP, axe, health) succeeded.
+    #[serde(default)]
+    pub inspected: bool,
     pub errors: Vec<String>,
 }
 

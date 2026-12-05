@@ -139,6 +139,7 @@ dependencies = [
  "auditor-model",
  "auditor-net",
  "auditor-policy",
+ "auditor-report",
  "auditor-static",
  "clap",
  "serde",
@@ -226,6 +227,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "auditor-report"
+version = "0.1.0"
+dependencies = [
+ "auditor-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "auditor-static"
 version = "0.1.0"
 dependencies = [
@@ -234,6 +244,7 @@ dependencies = [
  "auditor-model",
  "auditor-net",
  "psl",
+ "serde",
  "serde_json",
  "url",
 ]

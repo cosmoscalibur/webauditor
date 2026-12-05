@@ -81,6 +81,17 @@ pub fn lcp_element(page: &Value) -> Option<LcpElement> {
     })
 }
 
+/// Whether two runs agree so well that a third adds nothing: LCP and FCP within 10%.
+pub fn stable(runs: &[PerfRun]) -> bool {
+    let close = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= 0.1 * a.max(b),
+        _ => false,
+    };
+    runs.len() == 2
+        && close(runs[0].lcp_ms, runs[1].lcp_ms)
+        && close(runs[0].fcp_ms, runs[1].fcp_ms)
+}
+
 /// Index of the run whose LCP is closest to the median LCP.
 pub fn representative(runs: &[PerfRun]) -> usize {
     let lcps: Vec<f64> = runs.iter().filter_map(|r| r.lcp_ms).collect();
@@ -309,6 +320,19 @@ pub fn network_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_agreeing_runs_are_stable() {
+        let run = |lcp: f64, fcp: f64| PerfRun {
+            lcp_ms: Some(lcp),
+            fcp_ms: Some(fcp),
+            ..Default::default()
+        };
+        assert!(stable(&[run(2000.0, 1000.0), run(2150.0, 1050.0)]));
+        assert!(!stable(&[run(2000.0, 1000.0), run(2600.0, 1000.0)]));
+        assert!(!stable(&[run(2000.0, 1000.0)]));
+        assert!(!stable(&[PerfRun::default(), PerfRun::default()]));
+    }
 
     fn perf(median: PerfRun) -> PagePerformance {
         PagePerformance {

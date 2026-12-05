@@ -317,7 +317,7 @@ fn observe(dom: &Dom, page: &Url, base: Option<&str>) -> Vec<Observation> {
     out
 }
 
-fn registrable(url: &Url) -> String {
+pub(crate) fn registrable(url: &Url) -> String {
     use url::Host;
     match url.host() {
         Some(Host::Domain(d)) => {

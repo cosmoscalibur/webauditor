@@ -132,6 +132,10 @@ pub struct PageCapture {
     /// `Audits.issueAdded` params of CSP issues.
     pub csp_issues: Vec<Value>,
     pub axe: Option<Value>,
+    /// `Audits.issueAdded` params of mixed content and deprecation issues.
+    pub other_issues: Vec<Value>,
+    /// `{"js": [{url, total, unused}], "css": [...]}` in bytes; `None` when not measured.
+    pub coverage: Option<Value>,
     pub browser: String,
 }
 
@@ -143,6 +147,102 @@ pub struct EventSummary {
     pub main_url: Option<String>,
     pub main_headers: Vec<(String, String)>,
     pub csp_issues: Vec<Value>,
+    pub other_issues: Vec<Value>,
+}
+
+/// Unused bytes per script, from `Profiler.takePreciseCoverage`'s `result`.
+///
+/// Ranges nest (a function inside its parent); painted outer to inner, the
+/// innermost count decides each byte. Returns `(url, total bytes, unused bytes)`.
+pub fn js_coverage(result: &Value) -> Vec<(String, u64, u64)> {
+    let mut out = Vec::new();
+    for script in result.as_array().into_iter().flatten() {
+        let url = script["url"].as_str().unwrap_or_default();
+        if !url.starts_with("http") {
+            continue;
+        }
+        let mut ranges: Vec<(u64, u64, bool)> = script["functions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|f| f["ranges"].as_array().into_iter().flatten())
+            .filter_map(|r| {
+                Some((
+                    r["startOffset"].as_u64()?,
+                    r["endOffset"].as_u64()?,
+                    r["count"].as_u64()? > 0,
+                ))
+            })
+            .collect();
+        let total = ranges.iter().map(|r| r.1).max().unwrap_or(0);
+        if total == 0 {
+            continue;
+        }
+        ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut used = vec![false; total as usize];
+        for (start, end, run) in ranges {
+            for byte in &mut used[start.min(total) as usize..end.min(total) as usize] {
+                *byte = run;
+            }
+        }
+        let unused = used.iter().filter(|u| !**u).count() as u64;
+        out.push((url.to_string(), total, unused));
+    }
+    out
+}
+
+/// Bytes of each stylesheet not covered by a used rule.
+///
+/// `CSS.stopRuleUsageTracking` lists only the rules that were used; the size of
+/// each sheet comes from its `CSS.styleSheetAdded` header (which also names its
+/// URL), so comments and whitespace count as unused. Inline sheets are skipped.
+pub fn css_coverage(rule_usage: &Value, events: &[(String, Value)]) -> Vec<(String, u64, u64)> {
+    let mut sheets: std::collections::BTreeMap<&str, (&str, u64, u64)> = Default::default();
+    for (m, p) in events {
+        if m != "CSS.styleSheetAdded" {
+            continue;
+        }
+        let h = &p["header"];
+        if let (Some(id), Some(url), Some(len)) = (
+            h["styleSheetId"].as_str(),
+            h["sourceURL"].as_str(),
+            h["length"].as_u64(),
+        )
+            && url.starts_with("http") {
+                sheets.insert(id, (url, len, 0));
+            }
+    }
+    for r in rule_usage.as_array().into_iter().flatten() {
+        if !r["used"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let (Some(id), Some(s), Some(e)) = (
+            r["styleSheetId"].as_str(),
+            r["startOffset"].as_u64(),
+            r["endOffset"].as_u64(),
+        ) else {
+            continue;
+        };
+        if let Some(sheet) = sheets.get_mut(id) {
+            sheet.2 += e.saturating_sub(s);
+        }
+    }
+    let mut by_url: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    for (url, len, used) in sheets.into_values() {
+        let entry = by_url.entry(url.to_string()).or_default();
+        entry.0 += len;
+        entry.1 += len.saturating_sub(used);
+    }
+    by_url.into_iter().map(|(u, (t, un))| (u, t, un)).collect()
+}
+
+fn coverage_json(js: &[(String, u64, u64)], css: &[(String, u64, u64)]) -> Value {
+    let rows = |v: &[(String, u64, u64)]| -> Value {
+        v.iter()
+            .map(|(url, total, unused)| serde_json::json!({"url": url, "total": total, "unused": unused}))
+            .collect()
+    };
+    serde_json::json!({ "js": rows(js), "css": rows(css) })
 }
 
 /// Pure reduction of the CDP events recorded during one capture.
@@ -213,6 +313,14 @@ pub fn summarize_events(events: &[(String, Value)], main_frame: Option<&str>) ->
             }
             "Audits.issueAdded" if p["issue"]["code"] == "ContentSecurityPolicyIssue" => {
                 out.csp_issues.push(p.clone());
+            }
+            "Audits.issueAdded"
+                if matches!(
+                    p["issue"]["code"].as_str(),
+                    Some("MixedContentIssue" | "DeprecationIssue")
+                ) =>
+            {
+                out.other_issues.push(p.clone());
             }
             _ => {}
         }
@@ -400,6 +508,11 @@ async fn capture(s: &mut Session, req: &CaptureRequest) -> Result<PageCapture, S
     if let Some(c) = &candidate {
         install_candidate(s, c).await?;
     }
+    let measure_coverage = matches!(req.kind, CaptureKind::Inspect { .. });
+    let mut tracking = false;
+    if measure_coverage {
+        tracking = start_coverage(s).await;
+    }
     let mut out = PageCapture {
         browser: s.version.clone(),
         ..Default::default()
@@ -457,6 +570,9 @@ async fn capture(s: &mut Session, req: &CaptureRequest) -> Result<PageCapture, S
         out.page = collected
             .filter(|t| !t.is_empty())
             .and_then(|t| serde_json::from_str(&t).ok());
+        if tracking {
+            out.coverage = stop_coverage(s).await;
+        }
         if let CaptureKind::Inspect { axe: true, .. } = &req.kind {
             eval_string(s.browser.evaluate_script(AXE, false).await)?;
             let report = eval_string(s.browser.evaluate_script(AXE_RUN, true).await)?;
@@ -471,7 +587,98 @@ async fn capture(s: &mut Session, req: &CaptureRequest) -> Result<PageCapture, S
     out.main_headers = summary.main_headers;
     out.resources = summary.resources;
     out.csp_issues = summary.csp_issues;
+    out.other_issues = summary.other_issues;
+    if let Some(c) = out.coverage.take() {
+        // Stylesheet URLs come from the events, which are only complete now.
+        let css = css_coverage(&c["css_raw"], &events);
+        let js: Vec<(String, u64, u64)> = c["js"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                Some((
+                    r["url"].as_str()?.to_string(),
+                    r["total"].as_u64()?,
+                    r["unused"].as_u64()?,
+                ))
+            })
+            .collect();
+        out.coverage = Some(coverage_json(&js, &css));
+    }
     Ok(out)
+}
+
+/// Starts JS and CSS coverage. Best effort: a failure only means no coverage.
+async fn start_coverage(s: &mut Session) -> bool {
+    use rustenium_cdp_definitions::{
+        browser_protocol::{css, dom},
+        js_protocol::profiler,
+    };
+    let ok = s
+        .browser
+        .send_command(dom::commands::Enable::builder().build())
+        .await
+        .is_ok()
+        && s.browser
+            .send_command(css::commands::Enable::builder().build())
+            .await
+            .is_ok()
+        && s.browser
+            .send_command(css::commands::StartRuleUsageTracking::builder().build())
+            .await
+            .is_ok()
+        && s.browser
+            .send_command(profiler::commands::Enable::builder().build())
+            .await
+            .is_ok();
+    if !ok {
+        return false;
+    }
+    let cmd = profiler::commands::StartPreciseCoverage::builder()
+        .detailed(true)
+        .build();
+    s.browser.send_command(cmd).await.is_ok()
+}
+
+/// `{"js": [...], "css_raw": rule usage}`; the CSS part is resolved to URLs by the caller.
+async fn stop_coverage(s: &mut Session) -> Option<Value> {
+    use rustenium_cdp_definitions::{browser_protocol::css, js_protocol::profiler};
+    let js = s
+        .browser
+        .send_command(profiler::commands::TakePreciseCoverage::builder().build())
+        .await
+        .ok()
+        .and_then(|r| serde_json::to_value(&r).ok())?;
+    let usage = s
+        .browser
+        .send_command(css::commands::StopRuleUsageTracking::builder().build())
+        .await
+        .ok()
+        .and_then(|r| serde_json::to_value(&r).ok());
+    let _ = s
+        .browser
+        .send_command(profiler::commands::StopPreciseCoverage::builder().build())
+        .await;
+    if std::env::var_os("AUDITOR_BROWSER_DEBUG").is_some() {
+        eprintln!(
+            "[driver] coverage raw: {}",
+            js.to_string().chars().take(400).collect::<String>()
+        );
+    }
+    // The response is `{"id":..,"result":{"result":[...]}}`.
+    let result = js
+        .pointer("/result/result")
+        .or_else(|| js.get("result").filter(|v| v.is_array()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let js_rows: Vec<Value> = js_coverage(&result)
+        .into_iter()
+        .map(|(url, total, unused)| serde_json::json!({"url": url, "total": total, "unused": unused}))
+        .collect();
+    Some(serde_json::json!({
+        "js": js_rows,
+        "css_raw": usage.as_ref().and_then(|u| u.pointer("/result/ruleUsage").or_else(|| u.get("ruleUsage"))).cloned().unwrap_or(Value::Null),
+    }))
 }
 
 fn set_note(note: &Mutex<Option<String>>, text: String) {
@@ -615,6 +822,67 @@ mod tests {
 
     fn ev(method: &str, params: Value) -> (String, Value) {
         (method.to_string(), params)
+    }
+
+    #[test]
+    fn js_coverage_paints_inner_ranges_over_outer_ones() {
+        let result = json!([
+            {"scriptId":"1","url":"https://a.example/app.js","functions":[
+                {"functionName":"","isBlockCoverage":false,"ranges":[{"startOffset":0,"endOffset":100,"count":1}]},
+                {"functionName":"unused","isBlockCoverage":false,"ranges":[{"startOffset":20,"endOffset":70,"count":0}]},
+                {"functionName":"inner","isBlockCoverage":true,"ranges":[{"startOffset":30,"endOffset":40,"count":2}]}
+            ]},
+            {"scriptId":"2","url":"","functions":[]},
+            {"scriptId":"3","url":"chrome-extension://x/a.js","functions":[{"ranges":[{"startOffset":0,"endOffset":10,"count":0}]}]}
+        ]);
+        // Bytes 20..70 are unused except 30..40 that run again: 50 - 10.
+        assert_eq!(
+            js_coverage(&result),
+            vec![("https://a.example/app.js".to_string(), 100, 40)]
+        );
+    }
+
+    #[test]
+    fn css_coverage_sums_unused_rule_bytes_per_stylesheet_url() {
+        let events = vec![
+            ev(
+                "CSS.styleSheetAdded",
+                json!({"header": {"styleSheetId": "S1", "sourceURL": "https://a.example/site.css", "length": 400}}),
+            ),
+            ev(
+                "CSS.styleSheetAdded",
+                json!({"header": {"styleSheetId": "S2", "sourceURL": "", "length": 50}}),
+            ),
+        ];
+        // Only used rules are listed; everything else in the sheet is unused.
+        let usage = json!([
+            {"styleSheetId": "S1", "startOffset": 0, "endOffset": 100, "used": true},
+            {"styleSheetId": "S2", "startOffset": 0, "endOffset": 50, "used": true}
+        ]);
+        assert_eq!(
+            css_coverage(&usage, &events),
+            vec![("https://a.example/site.css".to_string(), 400, 300)]
+        );
+    }
+
+    #[test]
+    fn mixed_content_and_deprecation_issues_are_kept_apart_from_csp() {
+        let events = vec![
+            ev(
+                "Audits.issueAdded",
+                json!({"issue":{"code":"MixedContentIssue"}}),
+            ),
+            ev(
+                "Audits.issueAdded",
+                json!({"issue":{"code":"DeprecationIssue"}}),
+            ),
+            ev(
+                "Audits.issueAdded",
+                json!({"issue":{"code":"ContentSecurityPolicyIssue"}}),
+            ),
+        ];
+        let s = summarize_events(&events, None);
+        assert_eq!((s.csp_issues.len(), s.other_issues.len()), (1, 2));
     }
 
     #[test]

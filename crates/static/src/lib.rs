@@ -6,13 +6,17 @@
 pub mod a11y;
 pub mod aria;
 pub mod common;
+pub mod html_rules;
 pub mod inventory;
+pub mod scripts;
 
 use auditor_html::dom::parse;
 use auditor_model::Finding;
 use auditor_net::analyze::{PageAnalyzer, PageInfo};
 
+pub use html_rules::HtmlAnalyzer;
 pub use inventory::InventoryAnalyzer;
+pub use scripts::{MarkerRule, ScriptsAnalyzer};
 
 /// Static accessibility rules over every page.
 #[derive(Default)]

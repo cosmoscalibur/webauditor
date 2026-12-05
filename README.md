@@ -52,6 +52,11 @@ auditor dynamic --sitemap ... --profile desktop --runs 5 --csp-file candidate-po
 # No browser: static a11y rules and the CSP resource inventory of the served HTML
 auditor static --scope https://example.org --sitemap https://example.org/sitemap.xml
 auditor static --scope https://example.org --url https://example.org/ --only inventory --csp-file candidate-policy.txt
+auditor static --scope https://example.org --sitemap https://example.org/sitemap.xml --cache .auditor-cache   # unchanged pages are not downloaded again
+
+# One standard report from the JSON files above: root causes, priorities, charts
+auditor report -i links.json -i static.json -i dynamic.json --title "Example" -o report.html
+auditor report -i static.json --format md -o report.md --baseline previous-static.json
 ```
 
 Needs Chromium, Chrome or Edge (never downloaded). Pages are chosen by template: the seeds plus three pages per path segment and template (`--sample auto`), a number of pages, or `all`. Per page:

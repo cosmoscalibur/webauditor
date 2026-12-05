@@ -30,6 +30,8 @@ enum Command {
     Dynamic(DynamicArgs),
     /// Audit the served HTML without a browser: static accessibility rules and the static CSP inventory.
     Static(StaticArgs),
+    /// Build a standard report (HTML, Markdown or JSON) from audit reports.
+    Report(ReportArgs),
     /// Allow/deny list tooling.
     Lists {
         #[command(subcommand)]
@@ -86,6 +88,9 @@ struct LinksArgs {
     /// PEM file with an extra trusted CA certificate.
     #[arg(long)]
     cacert: Option<PathBuf>,
+    /// Directory that keeps fetched pages between runs; unchanged pages are not downloaded again.
+    #[arg(long)]
+    cache: Option<PathBuf>,
     /// Chromium, Chrome or Edge used to recheck `uncertain` links
     /// (default: AUDITOR_BROWSER, then PATH, then standard install locations).
     #[arg(long)]
@@ -102,9 +107,85 @@ struct LinksArgs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ReportFormat {
+    Html,
+    Md,
+    Json,
+}
+
+#[derive(Args)]
+struct ReportArgs {
+    /// JSON report from `links`, `static` or `dynamic`. Repeatable: the reports are merged.
+    #[arg(short, long, required = true)]
+    input: Vec<PathBuf>,
+    /// Reports of the previous run, to mark causes as new, persistent or resolved. Repeatable.
+    #[arg(long)]
+    baseline: Vec<PathBuf>,
+    /// Title of the report.
+    #[arg(long, default_value = "Web audit")]
+    title: String,
+    #[arg(long, value_enum, default_value = "html")]
+    format: ReportFormat,
+    /// Write the report to this file instead of stdout.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+fn read_inputs(paths: &[PathBuf]) -> Result<Vec<auditor_report::Input>, String> {
+    paths
+        .iter()
+        .map(|p| {
+            let text =
+                fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            let value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok(auditor_report::Input {
+                name: p.display().to_string(),
+                value,
+            })
+        })
+        .collect()
+}
+
+fn report(args: ReportArgs) -> Result<ExitCode, String> {
+    let inputs = read_inputs(&args.input)?;
+    let baseline = if args.baseline.is_empty() {
+        None
+    } else {
+        Some(read_inputs(&args.baseline)?)
+    };
+    let model = auditor_report::build(
+        &args.title,
+        &auditor_report::today(),
+        &inputs,
+        baseline.as_deref(),
+    );
+    let out = match args.format {
+        ReportFormat::Html => auditor_report::html::render(&model),
+        ReportFormat::Md => auditor_report::markdown::render(&model),
+        ReportFormat::Json => {
+            serde_json::to_string_pretty(&model).map_err(|e| e.to_string())? + "\n"
+        }
+    };
+    match &args.output {
+        Some(path) => {
+            fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))?
+        }
+        None => print!("{out}"),
+    }
+    eprintln!(
+        "{} root causes from {} finding(s)",
+        model.groups.len(),
+        model.groups.iter().map(|g| g.findings).sum::<usize>()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum StaticModule {
     A11y,
     Inventory,
+    Scripts,
+    Html,
 }
 
 #[derive(Args)]
@@ -125,14 +206,21 @@ struct StaticArgs {
     #[arg(long)]
     ignore_robots: bool,
     /// Modules to run.
-    #[arg(long, value_delimiter = ',', default_values = ["a11y", "inventory"])]
+    #[arg(long, value_delimiter = ',', default_values = ["a11y", "inventory", "scripts", "html"])]
     only: Vec<StaticModule>,
     /// Candidate CSP evaluated as report-only against every page.
     #[arg(long)]
     csp_file: Option<PathBuf>,
+    /// JSON file with extra rules for scripts that need a feature on the page:
+    /// `[{"id": "chat", "url": "chat.example/w.js", "markers": ["data-chat"]}]`.
+    #[arg(long)]
+    script_rules: Option<PathBuf>,
     /// PEM file with an extra trusted CA certificate.
     #[arg(long)]
     cacert: Option<PathBuf>,
+    /// Directory that keeps fetched pages between runs; unchanged pages are not downloaded again.
+    #[arg(long)]
+    cache: Option<PathBuf>,
     /// Exit with status 1 when a finding has at least this severity.
     #[arg(long, default_value = "error")]
     fail_on: Severity,
@@ -146,6 +234,7 @@ enum Module {
     Perf,
     Csp,
     A11y,
+    Health,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -169,7 +258,7 @@ struct DynamicArgs {
     #[arg(long, default_value = "auto")]
     sample: auditor_dynamic::sampling::SampleMode,
     /// Modules to run.
-    #[arg(long, value_delimiter = ',', default_values = ["perf", "csp", "a11y"])]
+    #[arg(long, value_delimiter = ',', default_values = ["perf", "csp", "a11y", "health"])]
     only: Vec<Module>,
     /// Network and CPU profile of the performance runs.
     #[arg(long, value_enum, default_value = "mobile")]
@@ -212,6 +301,7 @@ fn real_main() -> Result<ExitCode, String> {
         Command::Links(args) => links(args),
         Command::Dynamic(args) => dynamic(args),
         Command::Static(args) => static_audit(args),
+        Command::Report(args) => report(args),
         Command::Lists {
             command: ListsCommand::Check(args),
         } => lists_check(args),
@@ -314,6 +404,9 @@ fn audit_config(args: &LinksArgs, loaded: &Loaded) -> Result<AuditConfig, String
     if let Some(path) = cacert {
         let pem = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         audit.client.extra_roots = load_pem_certs(&pem)?;
+    }
+    if let Some(dir) = &args.cache {
+        audit.cache = Some(Arc::new(auditor_net::cache::PageCache::open(dir)?));
     }
     Ok(audit)
 }
@@ -443,6 +536,7 @@ fn dynamic(args: DynamicArgs) -> Result<ExitCode, String> {
     audit.perf = args.only.contains(&Module::Perf);
     audit.csp = args.only.contains(&Module::Csp);
     audit.a11y = args.only.contains(&Module::A11y);
+    audit.health = args.only.contains(&Module::Health);
     audit.profile = match args.profile {
         ProfileArg::Mobile => auditor_browser::Profile::Mobile,
         ProfileArg::Desktop => auditor_browser::Profile::Desktop,
@@ -538,6 +632,7 @@ fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
         ignore_robots: args.ignore_robots,
         budget: None,
         cacert: args.cacert.clone(),
+        cache: args.cache.clone(),
         browser_path: None,
         browser_flag: Vec::new(),
         fail_on: args.fail_on,
@@ -556,6 +651,24 @@ fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
             .push(Arc::new(auditor_static::InventoryAnalyzer::new(
                 candidate.as_deref(),
             )));
+    }
+    if args.only.contains(&StaticModule::Html) {
+        audit
+            .analyzers
+            .push(Arc::new(auditor_static::HtmlAnalyzer::default()));
+    }
+    if args.only.contains(&StaticModule::Scripts) {
+        let extra = match &args.script_rules {
+            Some(path) => serde_json::from_str(
+                &fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+            None => Vec::new(),
+        };
+        audit
+            .analyzers
+            .push(Arc::new(auditor_static::ScriptsAnalyzer::new(extra)));
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

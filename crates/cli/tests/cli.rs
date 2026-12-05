@@ -48,6 +48,14 @@ fn serve_with(other: &str) -> String {
                         "text/html",
                         "<!doctype html><html><head><title>t</title><script src=\"https://cdn.example/a.js\"></script></head>\n<body><main><img src=\"/a.png\"><a href=\"/ok\">Leer más</a></main></body></html>".to_string(),
                     ),
+                    "/js-page" if request.to_ascii_lowercase().contains("if-none-match: \"v1\"") => {
+                        (304, "text/html", String::new())
+                    }
+                    "/js-page" => (
+                        200,
+                        "text/html",
+                        "<script src=\"/js/jquery-3.5.1.min.js\"></script><script src=\"https://cdn.example/jquery/3.6.0/jquery.min.js\"></script><script src=\"/a.js\"></script><script src=\"/a.js\"></script>".to_string(),
+                    ),
                     "/clean" => (200, "text/html", "<a href=\"/ok\">ok</a>".to_string()),
                     "/blocked" => (403, "text/plain", String::new()),
                     // Answers only to what a browser sends for a navigation.
@@ -80,6 +88,8 @@ fn serve_with(other: &str) -> String {
                 };
                 let extra = if path.starts_with("/static-page") {
                     "Content-Security-Policy: script-src 'self'\r\n"
+                } else if path.starts_with("/js-page") {
+                    "ETag: \"v1\"\r\n"
                 } else {
                     ""
                 };
@@ -497,5 +507,132 @@ fn static_modules_can_be_selected_and_a_candidate_policy_is_report_only() {
         .filter(|f| f["rule_id"] == "csp-static-blocked")
         .all(|f| f["severity"] == "low" || f["evidence"]["disposition"] == "enforce");
     assert!(low);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn static_reports_repeated_scripts() {
+    let base = serve();
+    let page = format!("{base}/js-page");
+    let out = auditor(
+        &[
+            "static",
+            "--scope",
+            &base,
+            "--url",
+            &page,
+            "--only",
+            "scripts",
+            "--fail-on",
+            "high",
+        ],
+        None,
+    );
+    let ids = rules(&json(&out));
+    assert!(ids.iter().any(|r| r == "js-duplicate-library"), "{ids:?}");
+    assert!(ids.iter().any(|r| r == "js-duplicate-url"), "{ids:?}");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn report_groups_findings_and_renders_every_format() {
+    let base = serve();
+    let page = format!("{base}/static-page");
+    let dir = std::env::temp_dir().join(format!("auditor-report-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("static.json");
+    let out = auditor(
+        &[
+            "static",
+            "--scope",
+            &base,
+            "--url",
+            &page,
+            "-o",
+            input.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(out.status.code().is_some());
+    let html = auditor(
+        &[
+            "report",
+            "-i",
+            input.to_str().unwrap(),
+            "--title",
+            "Fixture",
+        ],
+        None,
+    );
+    let html = String::from_utf8_lossy(&html.stdout);
+    assert!(
+        html.starts_with("<!doctype html>")
+            && html.contains("Fixture")
+            && html.contains("Start here")
+    );
+    let md = auditor(
+        &["report", "-i", input.to_str().unwrap(), "--format", "md"],
+        None,
+    );
+    assert!(String::from_utf8_lossy(&md.stdout).contains("## Start here"));
+    let model = json(&auditor(
+        &["report", "-i", input.to_str().unwrap(), "--format", "json"],
+        None,
+    ));
+    assert!(!model["groups"].as_array().unwrap().is_empty());
+    // Against itself as baseline nothing is new and nothing is resolved.
+    let diff = json(&auditor(
+        &[
+            "report",
+            "-i",
+            input.to_str().unwrap(),
+            "--baseline",
+            input.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+    ));
+    assert_eq!(diff["resolved"].as_array().unwrap().len(), 0);
+    assert!(
+        diff["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["change"] == "persistent")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_page_cache_revalidates_instead_of_downloading_again() {
+    let base = serve();
+    let page = format!("{base}/js-page");
+    let dir = std::env::temp_dir().join(format!("auditor-pagecache-{}", std::process::id()));
+    let run = || {
+        json(&auditor(
+            &[
+                "static",
+                "--scope",
+                &base,
+                "--url",
+                &page,
+                "--only",
+                "scripts",
+                "--cache",
+                dir.to_str().unwrap(),
+                "--fail-on",
+                "error",
+            ],
+            None,
+        ))
+    };
+    let first = run();
+    assert_eq!(first["modules"]["cache"]["fetched"], 1);
+    let second = run();
+    assert_eq!(second["modules"]["cache"]["revalidated_304"], 1);
+    assert_eq!(second["modules"]["cache"]["fetched"], 0);
+    // The analysis of the cached copy is identical.
+    assert_eq!(rules(&first), rules(&second));
     let _ = fs::remove_dir_all(&dir);
 }

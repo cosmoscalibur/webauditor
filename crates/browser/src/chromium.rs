@@ -134,6 +134,7 @@ pub(crate) async fn launch(opts: &ChromiumOptions, mode: Mode) -> Result<Session
                 "Network.loadingFailed",
                 "Page.loadEventFired",
                 "Audits.issueAdded",
+                "CSS.styleSheetAdded",
             ],
             move |e| {
                 let sink = sink.clone();
