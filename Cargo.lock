@@ -118,6 +118,7 @@ version = "0.1.0"
 dependencies = [
  "auditor-net",
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "libc",
  "psl",
@@ -134,6 +135,7 @@ name = "auditor-cli"
 version = "0.1.0"
 dependencies = [
  "auditor-browser",
+ "auditor-dynamic",
  "auditor-model",
  "auditor-net",
  "auditor-policy",
@@ -142,6 +144,30 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "url",
+]
+
+[[package]]
+name = "auditor-csp"
+version = "0.1.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
+name = "auditor-dynamic"
+version = "0.1.0"
+dependencies = [
+ "auditor-browser",
+ "auditor-csp",
+ "auditor-html",
+ "auditor-model",
+ "auditor-net",
+ "auditor-policy",
+ "axum",
+ "futures-util",
+ "serde_json",
+ "tokio",
  "url",
 ]
 

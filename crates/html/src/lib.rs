@@ -1,6 +1,6 @@
 //! Extraction of URL references from HTML, with line, zone, section and link text.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
 
 use auditor_model::Zone;
 use html5ever::tendril::{ByteTendril, ReadExt};
@@ -54,6 +54,37 @@ pub struct Extraction {
     /// First `<base href>`, if any.
     pub base: Option<String>,
     pub refs: Vec<Reference>,
+    /// `tag@depth` of the first levels of the document: its template skeleton.
+    pub skeleton: BTreeSet<String>,
+}
+
+impl Extraction {
+    /// Stable across pages that share a template: the skeleton plus the
+    /// script and stylesheet URLs without their query strings.
+    pub fn fingerprint(&self) -> u64 {
+        let mut parts: Vec<String> = self.skeleton.iter().cloned().collect();
+        let mut assets: Vec<String> = self
+            .refs
+            .iter()
+            .filter(|r| matches!(r.kind, RefKind::Script | RefKind::Stylesheet))
+            .map(|r| {
+                r.raw
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assets.sort();
+        assets.dedup();
+        parts.extend(assets);
+        let mut h: u64 = 0xcbf29ce484222325;
+        for byte in parts.join("\n").bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
 }
 
 /// Result of resolving a raw reference against a page.
@@ -150,9 +181,42 @@ struct State {
     in_style: bool,
     style_line: u64,
     style_text: String,
+    depth: u32,
+    skeleton: BTreeSet<String>,
+}
+
+const SKELETON_DEPTH: u32 = 4;
+
+fn is_void(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 impl State {
+    fn enter(&mut self, name: &str, void: bool) {
+        if self.depth <= SKELETON_DEPTH {
+            self.skeleton.insert(format!("{name}@{}", self.depth));
+        }
+        if !void {
+            self.depth += 1;
+        }
+    }
+
     fn zone(&self) -> Zone {
         if self.nav > 0 {
             Zone::Menu
@@ -234,6 +298,7 @@ impl TokenSink for Sink {
                             .iter()
                             .map(|a| (a.name.local.to_string(), a.value.to_string()))
                             .collect();
+                        st.enter(name, is_void(name) || tag.self_closing);
                         let result = start_tag(&mut st, name, &attrs, line);
                         if !tag.self_closing {
                             return result;
@@ -369,6 +434,9 @@ fn start_tag(
 }
 
 fn end_tag(st: &mut State, name: &str, line: u64) {
+    if !is_void(name) {
+        st.depth = st.depth.saturating_sub(1);
+    }
     match name {
         "nav" => st.nav = st.nav.saturating_sub(1),
         "header" => st.header = st.header.saturating_sub(1),
@@ -423,6 +491,7 @@ pub fn extract(html: &str) -> Extraction {
     Extraction {
         base: st.base,
         refs: st.refs,
+        skeleton: st.skeleton,
     }
 }
 
@@ -509,6 +578,25 @@ mod tests {
             r#"<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="dns-prefetch preconnect" href="https://x.example"><link rel="preload" href="/a.css" as="style">"#,
         );
         assert_eq!(raws(&e), vec!["/a.css"]);
+    }
+
+    #[test]
+    fn pages_of_one_template_share_a_fingerprint() {
+        let page = |items: usize, title: &str| {
+            format!(
+                "<html><head><title>{title}</title><link rel=\"stylesheet\" href=\"/a.css?v=1\"><script src=\"/app.js\"></script></head><body><header></header><main><ul>{}</ul></main><footer></footer></body></html>",
+                "<li><a href=\"/x\">x</a></li>".repeat(items)
+            )
+        };
+        let a = extract(&page(2, "one")).fingerprint();
+        let b = extract(&page(9, "another title")).fingerprint();
+        assert_eq!(a, b);
+        let other = extract("<html><head></head><body><div><form></form></div></body></html>")
+            .fingerprint();
+        assert_ne!(a, other);
+        // A different asset set is a different template.
+        let c = extract(&page(2, "t").replace("/app.js", "/other.js")).fingerprint();
+        assert_ne!(a, c);
     }
 
     #[test]

@@ -42,6 +42,22 @@ A sample (10%, at least one) of the `uncertain` third-party links is rechecked w
 
 `auditor explain` lists every rule; `auditor lists check` validates the lists.
 
+## Browser audits
+
+```sh
+auditor dynamic --sitemap https://example.org/sitemap.xml            # perf, csp, a11y
+auditor dynamic --url https://example.org/ --only a11y,csp --sample 1
+auditor dynamic --sitemap ... --profile desktop --runs 5 --csp-file candidate-policy.txt -o dynamic.json
+```
+
+Needs Chromium, Chrome or Edge (never downloaded). Pages are chosen by template: the seeds plus three pages per path segment and template (`--sample auto`), a number of pages, or `all`. Per page:
+
+- **Performance** (lab data, never field data): LCP, FCP, TTFB, CLS, TBT and a waterfall, median of `--runs` under a declared `mobile` or `desktop` network and CPU profile; findings `perf-*`.
+- **CSP**: served policies, violations reported by the browser, a resource inventory (`done`/`pending`, first or third party), unused allowances, and an optional candidate policy evaluated as report-only.
+- **Accessibility**: axe-core, one finding per failed rule (`a11y-<rule>`).
+
+`auditor explain` documents every rule.
+
 ## Development
 
 ```sh

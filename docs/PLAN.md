@@ -29,7 +29,7 @@ Targets: Linux, Windows, macOS (x86_64 + aarch64 on macOS). Native only: **no WA
 | Mode | Uses | Covers |
 |---|---|---|
 | `static` (base) | HTTP + HTML parsing | Everything visible in responses; suitable for full-site sweeps |
-| `dynamic` | Chromium via CDP, **sampled**; Firefox via WebDriver BiDi if the spike allows | Runtime resources, effective CSP and violations, lab Web Vitals, axe-core |
+| `dynamic` | Chromium via CDP, **sampled** (Firefox dropped: one backend) | Runtime resources, effective CSP and violations, lab Web Vitals, axe-core |
 
 `--url <u>` applies both modes to a single page. If no browser is found, `dynamic` is skipped and the report says so explicitly.
 
@@ -74,8 +74,8 @@ Targets: Linux, Windows, macOS (x86_64 + aarch64 on macOS). Native only: **no WA
 ### 6.1 Browser layer
 
 - Own trait `Browser` with declared capabilities (`supports_throttling`, `supports_layout_shift`, …). Rules needing a missing capability are **skipped and reported as skipped**.
-- Backends: Chromium/Chrome/Edge via **CDP direct (no chromedriver)**; Firefox via **WebDriver BiDi direct (no geckodriver)**.
-- Canonical performance metrics are **Chromium only**: throttling is a CDP feature, CLS (Layout Instability API) is not supported in Firefox.
+- Backend: Chromium/Chrome/Edge via **CDP direct (no chromedriver)**. Firefox was dropped by the owner (2026-10-26): everything runs on Chromium.
+- Performance metrics need CDP throttling and the Layout Instability API, both Chromium features.
 - Candidate library: **rustenium** (MIT; WebDriver BiDi + CDP; Chrome and Firefox). Per its listing, Chrome uses chromedriver for BiDi and connects directly only for CDP → for Chrome always use CDP. Unverified: raw/arbitrary CDP commands and events, Firefox BiDi without geckodriver, maturity (version 1.1.10 seen; no history/usage checked).
 - Fallback for raw CDP: **cdp-lite** (MIT, minimal Tokio CDP client). Not needed after the spike.
 - **Spike result** (`docs/SPIKE-BROWSER.md`, recommendation pending owner confirmation): rustenium over CDP passes acceptance items 1–4 (no chromedriver, no download when the binary path is given); Firefox over BiDi without geckodriver passes item 5 with a workaround. Recommended: rustenium for Chromium now and Firefox in phase 7, one backend for the link recheck and the dynamic modules. browser_oxide is not recommended: its purpose is stealth fingerprinting (conflicts with section 2), it has no plain `http`, no custom CA, no HTTP status on `Page`, and it failed to navigate reliably in the spike.
@@ -248,7 +248,7 @@ auditor/
 | 4 | **Links, HTML integrity, local indexability, sitemap, SEO** | Every rule in 6.3 has a passing good/bad test; link verdict taxonomy, protocol checks (6.4) and list semantics (6.5) pass their fixtures |
 | 5 | **Repeated JS, JS audit, compression** | Preserved behaviors (10) reproduced as tests |
 | 6 | **`dynamic` on Chromium (CDP):** runtime resources, CSP violations, lab Web Vitals, axe-core, full dynamic inventory, browser recheck of `uncertain` links (6.4) | Median of N runs stable within a stated tolerance on fixtures |
-| 7 | **Firefox via BiDi** (a11y + resources) — only if spike item (e) passes | Same fixtures pass on Firefox for supported capabilities |
+| 7 | ~~Firefox via BiDi~~ — dropped (owner decision, 2026-10-26) | — |
 | 8 | **Operations:** `diff` between runs (new/resolved), SARIF, binary releases | Release workflow produces 3-OS binaries |
 
 ### Spike (phase 0b): rustenium acceptance list
@@ -294,17 +294,23 @@ Verified (web search, this session): rustenium is MIT and covers BiDi + CDP for 
 
 **Verified by the browser spike:** rustenium raw CDP commands and events, throttling, CSP issue events, Chromium without chromedriver, Firefox BiDi without geckodriver (with a context workaround), all on Linux only.
 
-**Not verified:** rustenium on Windows and macOS; retire.js database license; current Firefox CDP/BiDi status; MPL-2.0 implications for embedding axe-core; whether the "expected outcomes" set in 6.4 (which statuses count as `broken` vs `uncertain`) fits real third parties; whether a browser-style User-Agent from the first request and the 10% browser recheck resolve a meaningful share of `uncertain` links.
+**Not verified:** rustenium on Windows and macOS; retire.js database license; current Firefox CDP/BiDi status; MPL-2.0 implications for embedding axe-core beyond shipping the unmodified file with its license; whether the "expected outcomes" set in 6.4 (which statuses count as `broken` vs `uncertain`) fits real third parties; whether a browser-style User-Agent from the first request and the 10% browser recheck resolve a meaningful share of `uncertain` links.
 
 ## 13. Implementation status
 
-Implemented (workspace in `crates/`, 90 tests):
+Implemented (workspace in `crates/`, with unit, fixture and real-browser tests):
 
 - `model`: `Finding`, `Severity` (info < low < warning < high < error), `LinkRecord`, versioned JSON `Report`, rule documentation (`auditor explain`).
 - `policy`: URL normalization, allow/deny matchers (`host`, `url`, `path`, `regex`), scope, list files and shorthand.
 - `html`: tokenizer-based reference extraction with line, zone, section and link text; reference resolution (`<base>`, relative, protocol-relative).
 - `net`: HTTP client (rustls + ring, bundled web PKI roots plus `--cacert`), verification pipeline of 6.4 (HEAD→GET fallback, retries, manual redirects, per-host gate, circuit breaker, request budget), TLS error classification, `http-outdated`, `insecure-link`, `scheme-mismatch`, `scope-plain-http`, sitemap and sitemapindex parsing, `robots.txt` for scope pages, deterministic 10% recheck selection and the `Rechecker` trait.
 - `browser`: Chromium over CDP through rustenium as the recheck backend (`ChromiumRechecker`): binary detection, dedicated thread with panic containment, main-document-only loading, classification of `ERR_*` names and the cross-domain rule. Workaround for a rustenium 1.1.15 bug: the resource-type filter of `on_request_with_options` is ignored on the first registration, so documents are continued explicitly.
+- `csp`: CSP parser, directive fallback chains and URL-source matching (host, scheme, wildcard, port, path, `'self'`). Nonces, hashes and `'strict-dynamic'` are not evaluated; the browser is the judge of what is blocked.
+- `dynamic` (`auditor dynamic`, phase 6 of the plan, Chromium only):
+  - **Sampling** (section 5): strata = first path segment + template fingerprint (skeleton of the first four levels plus script and stylesheet URLs), learned by fetching up to 12 pages per segment; `auto` = seeds + 3 pages per stratum, `N`, `all`; a stratum whose sample has a high or error finding is expanded by up to 10 pages (one round). Deterministic.
+  - **Performance** (lab): LCP, FCP, TTFB, CLS (session windows), TBT (Long Tasks after FCP), load, waterfall, median of N runs (default 3) under a declared `mobile` (4x CPU, 1.6 Mbps, 150 ms) or `desktop` profile with the cache disabled. Rules `perf-*`: thresholds (indicative, labelled lab), render-blocking scripts, lazy or unprioritized LCP image, images without dimensions, `@font-face` without `font-display`, heavy third parties, HTTP/1.1.
+  - **CSP**: served policies (headers and `<meta>`), violations reported by the browser (`securitypolicyviolation` and `Audits` issues) grouped by disposition and directive, a resource inventory with `done`/`pending` per host (first or third party), `unused-allowance` candidates, and `--csp-file`: a candidate policy injected as `Content-Security-Policy-Report-Only` on every document (the response is fulfilled again, because Chromium ignores header overrides on a continued response).
+  - **a11y**: axe-core 4.14.0 (MPL-2.0, embedded unmodified with its license, `crates/browser/data`) run in the loaded page; one rule id per axe rule (`a11y-<id>`), severity from the axe impact.
 - `cli`: `auditor links`, `auditor lists check`, `auditor explain`, `auditor.toml`, `--fail-on` exit code, per-rule severity overrides.
 - Progress lines on stderr; page bodies are not retained (references are extracted as each page arrives). Sampled resident memory on a sitemap of roughly two thousand pages: 715 MB and growing before the change, 46 to 112 MB at comparable points after it (not a measured peak).
 - `host-unverified`: URLs skipped by the circuit breaker are reported once per host instead of once per URL.
@@ -314,5 +320,6 @@ Not implemented yet:
 
 - `--insecure` for content analysis, auth (headers, cookies), `--resolve`, proxy options other than the environment variables.
 - Gzip sitemaps, `#fragment` anchors, `mailto`/`tel` syntax checks, JSON-LD URLs, charset detection (bodies are decoded as UTF-8).
-- All modules of section 6 other than link verification, protocol checks and lists.
+- Of section 6: everything except link verification, protocol checks, lists and the three dynamic modules above (headers grading, JS audit, compression, SEO, sitemap rules, indexability, static a11y rules).
+- INP (needs interactions defined in config); the static inventory of 6.2 (`unknown-needs-dynamic`); `--csp-file` for static mode.
 - `scope-plain-http` has unit coverage of its building blocks only: its request targets public hostnames, which the fixtures cannot reach.

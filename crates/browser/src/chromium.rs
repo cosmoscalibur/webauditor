@@ -55,12 +55,22 @@ impl ChromiumOptions {
     }
 }
 
-type Events = Arc<Mutex<Vec<(String, Value)>>>;
+pub(crate) type Events = Arc<Mutex<Vec<(String, Value)>>>;
 
-struct Session {
-    browser: ChromeBrowser,
-    events: Events,
-    _profile: TempDir,
+/// What a session is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Link recheck: main document only.
+    DocumentOnly,
+    /// Page audits: everything loads and observers are installed.
+    Full,
+}
+
+pub(crate) struct Session {
+    pub(crate) browser: ChromeBrowser,
+    pub(crate) events: Events,
+    pub(crate) version: String,
+    pub(crate) _profile: TempDir,
 }
 
 struct Job {
@@ -75,17 +85,17 @@ pub struct ChromiumRechecker {
 }
 
 #[cfg(unix)]
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() == 0 }
 }
 
 #[cfg(not(unix))]
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     false
 }
 
-async fn launch(opts: &ChromiumOptions) -> Result<Session, String> {
+pub(crate) async fn launch(opts: &ChromiumOptions, mode: Mode) -> Result<Session, String> {
     let profile =
         tempfile::tempdir().map_err(|e| format!("cannot create a browser profile: {e}"))?;
     let mut flags: Vec<String> = [
@@ -117,7 +127,14 @@ async fn launch(opts: &ChromiumOptions) -> Result<Session, String> {
     let sink = events.clone();
     browser
         .add_event_handler(
-            ["Network.responseReceived", "Network.loadingFailed"],
+            [
+                "Network.requestWillBeSent",
+                "Network.responseReceived",
+                "Network.loadingFinished",
+                "Network.loadingFailed",
+                "Page.loadEventFired",
+                "Audits.issueAdded",
+            ],
             move |e| {
                 let sink = sink.clone();
                 async move {
@@ -144,47 +161,61 @@ async fn launch(opts: &ChromiumOptions) -> Result<Session, String> {
         )
         .await
         .map_err(|e| fail("Emulation.setUserAgentOverride", &e))?;
-    // Everything but documents is refused: the verdict needs only the main
-    // response, and third-party pages should not be loaded any further.
-    // rustenium 1.1.15 ignores the resource-type filter on the first
-    // registration (every request pauses), so documents are continued here.
-    browser
-        .on_request_with_options(
-            |request| async move {
-                if matches!(request.cdp_resource_type, ResourceType::Document) {
-                    let _ = request.continue_().await;
-                } else {
-                    let _ = request.abort().await;
-                }
-            },
-            RequestInterceptOptions::default().resource_types([
-                ResourceType::Stylesheet,
-                ResourceType::Image,
-                ResourceType::Media,
-                ResourceType::Font,
-                ResourceType::Script,
-                ResourceType::TextTrack,
-                ResourceType::Xhr,
-                ResourceType::Fetch,
-                ResourceType::Prefetch,
-                ResourceType::EventSource,
-                ResourceType::WebSocket,
-                ResourceType::Manifest,
-                ResourceType::Ping,
-                ResourceType::Other,
-            ]),
-        )
-        .await
-        .map_err(|e| fail("request interception", &e))?;
-    browser
-        .send_command(
-            emulation::commands::SetScriptExecutionDisabled::builder()
-                .value(true)
-                .build()
-                .map_err(|e| fail("script execution", &e))?,
-        )
-        .await
-        .map_err(|e| fail("Emulation.setScriptExecutionDisabled", &e))?;
+    if mode == Mode::DocumentOnly {
+        // Everything but documents is refused: the verdict needs only the main
+        // response, and third-party pages should not be loaded any further.
+        // rustenium 1.1.15 ignores the resource-type filter on the first
+        // registration (every request pauses), so documents are continued here.
+        browser
+            .on_request_with_options(
+                |request| async move {
+                    if matches!(request.cdp_resource_type, ResourceType::Document) {
+                        let _ = request.continue_().await;
+                    } else {
+                        let _ = request.abort().await;
+                    }
+                },
+                RequestInterceptOptions::default().resource_types([
+                    ResourceType::Stylesheet,
+                    ResourceType::Image,
+                    ResourceType::Media,
+                    ResourceType::Font,
+                    ResourceType::Script,
+                    ResourceType::TextTrack,
+                    ResourceType::Xhr,
+                    ResourceType::Fetch,
+                    ResourceType::Prefetch,
+                    ResourceType::EventSource,
+                    ResourceType::WebSocket,
+                    ResourceType::Manifest,
+                    ResourceType::Ping,
+                    ResourceType::Other,
+                ]),
+            )
+            .await
+            .map_err(|e| fail("request interception", &e))?;
+        browser
+            .send_command(
+                emulation::commands::SetScriptExecutionDisabled::builder()
+                    .value(true)
+                    .build()
+                    .map_err(|e| fail("script execution", &e))?,
+            )
+            .await
+            .map_err(|e| fail("Emulation.setScriptExecutionDisabled", &e))?;
+    } else {
+        browser
+            .send_command(
+                rustenium_cdp_definitions::browser_protocol::audits::commands::Enable::builder()
+                    .build(),
+            )
+            .await
+            .map_err(|e| fail("Audits.enable", &e))?;
+        browser
+            .add_preload_script(crate::page_js::INIT_SCRIPT)
+            .await
+            .map_err(|e| fail("init script", &e))?;
+    }
     let headers =
         network::types::Headers::new(serde_json::json!({ AUDITOR_HEADER.0: AUDITOR_HEADER.1 }));
     browser
@@ -196,9 +227,23 @@ async fn launch(opts: &ChromiumOptions) -> Result<Session, String> {
         )
         .await
         .map_err(|e| fail("Network.setExtraHTTPHeaders", &e))?;
+    let version = match browser
+        .send_command(
+            rustenium_cdp_definitions::browser_protocol::browser::commands::GetVersion::builder()
+                .build(),
+        )
+        .await
+    {
+        Ok(r) => r.result["product"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string(),
+        Err(_) => "unknown".to_string(),
+    };
     Ok(Session {
         browser,
         events,
+        version,
         _profile: profile,
     })
 }
@@ -318,7 +363,10 @@ fn worker(
                 continue;
             }
             if session.is_none() {
-                match AssertUnwindSafe(launch(&opts)).catch_unwind().await {
+                match AssertUnwindSafe(launch(&opts, Mode::DocumentOnly))
+                    .catch_unwind()
+                    .await
+                {
                     Ok(Ok(s)) => session = Some(s),
                     Ok(Err(e)) => {
                         set_note(&note, format!("browser could not be started: {e}"));

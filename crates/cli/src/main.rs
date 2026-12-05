@@ -26,6 +26,8 @@ struct Cli {
 enum Command {
     /// Verify links and sitemap entries of a site.
     Links(LinksArgs),
+    /// Audit pages in a browser: lab performance, CSP and accessibility.
+    Dynamic(DynamicArgs),
     /// Allow/deny list tooling.
     Lists {
         #[command(subcommand)]
@@ -97,6 +99,62 @@ struct LinksArgs {
     output: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Module {
+    Perf,
+    Csp,
+    A11y,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ProfileArg {
+    Mobile,
+    Desktop,
+}
+
+#[derive(Args)]
+struct DynamicArgs {
+    /// Config file (default: ./auditor.toml when present).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// Page URL to audit; always included. Repeatable.
+    #[arg(long)]
+    url: Vec<String>,
+    /// Sitemap URL to draw pages from. Repeatable.
+    #[arg(long)]
+    sitemap: Vec<String>,
+    /// `auto` (seeds plus three pages per template), `all`, or a number of pages.
+    #[arg(long, default_value = "auto")]
+    sample: auditor_dynamic::sampling::SampleMode,
+    /// Modules to run.
+    #[arg(long, value_delimiter = ',', default_values = ["perf", "csp", "a11y"])]
+    only: Vec<Module>,
+    /// Network and CPU profile of the performance runs.
+    #[arg(long, value_enum, default_value = "mobile")]
+    profile: ProfileArg,
+    /// Performance runs per page (the report carries the median).
+    #[arg(long, default_value_t = 3)]
+    runs: usize,
+    /// Candidate CSP evaluated as report-only on every page.
+    #[arg(long)]
+    csp_file: Option<PathBuf>,
+    /// PEM file with an extra trusted CA certificate (for the sitemap and template probes).
+    #[arg(long)]
+    cacert: Option<PathBuf>,
+    /// Chromium, Chrome or Edge to use.
+    #[arg(long)]
+    browser_path: Option<PathBuf>,
+    /// Extra browser command-line flag. Repeatable.
+    #[arg(long)]
+    browser_flag: Vec<String>,
+    /// Exit with status 1 when a finding has at least this severity.
+    #[arg(long, default_value = "error")]
+    fail_on: Severity,
+    /// Write the JSON report to this file instead of stdout.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
     match real_main() {
         Ok(code) => code,
@@ -110,6 +168,7 @@ fn main() -> ExitCode {
 fn real_main() -> Result<ExitCode, String> {
     match Cli::parse().command {
         Command::Links(args) => links(args),
+        Command::Dynamic(args) => dynamic(args),
         Command::Lists {
             command: ListsCommand::Check(args),
         } => lists_check(args),
@@ -303,4 +362,117 @@ fn print_summary(report: &Report) {
             r.uncertain_external
         );
     }
+}
+
+fn dynamic(args: DynamicArgs) -> Result<ExitCode, String> {
+    let loaded = load(args.config.as_deref())?;
+    let cfg = &loaded.config;
+    let binary = detect::find(
+        args.browser_path
+            .clone()
+            .or_else(|| {
+                cfg.run.browser_path.as_ref().map(|p| {
+                    if p.is_absolute() {
+                        p.clone()
+                    } else {
+                        loaded.base.join(p)
+                    }
+                })
+            })
+            .as_deref(),
+    )?;
+    let mut browser = ChromiumOptions::new(binary);
+    browser.extra_flags = cfg
+        .run
+        .browser_flags
+        .iter()
+        .chain(&args.browser_flag)
+        .cloned()
+        .collect();
+    let mut audit = auditor_dynamic::DynamicConfig::new(browser);
+    for u in args.url.iter().chain(&cfg.seeds.pages) {
+        audit.urls.push(parse_http_url(u, "page")?);
+    }
+    for u in args.sitemap.iter().chain(&cfg.seeds.sitemaps) {
+        audit.sitemaps.push(parse_http_url(u, "sitemap")?);
+    }
+    audit.sample = args.sample.clone();
+    audit.perf = args.only.contains(&Module::Perf);
+    audit.csp = args.only.contains(&Module::Csp);
+    audit.a11y = args.only.contains(&Module::A11y);
+    audit.profile = match args.profile {
+        ProfileArg::Mobile => auditor_browser::Profile::Mobile,
+        ProfileArg::Desktop => auditor_browser::Profile::Desktop,
+    };
+    audit.runs = args.runs.max(1);
+    if let Some(path) = &args.csp_file {
+        let text =
+            fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let policy = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        audit.candidate_csp = Some(policy);
+    }
+    audit.severity_overrides = cfg.severity.clone();
+    let cacert = args.cacert.clone().or_else(|| {
+        cfg.run.cacert.as_ref().map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                loaded.base.join(p)
+            }
+        })
+    });
+    if let Some(path) = cacert {
+        let pem = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        audit.client.extra_roots = load_pem_certs(&pem)?;
+    }
+    audit.progress = Some(Arc::new(|line| eprintln!("{line}")));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let report = runtime.block_on(auditor_dynamic::run(audit))?;
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    match &args.output {
+        Some(path) => fs::write(path, json + "\n")
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+        None => println!("{json}"),
+    }
+    let s = &report.summary;
+    eprintln!(
+        "audited {} pages ({} captured, {} failed) with {} on {}",
+        s.pages_requested,
+        s.pages_captured,
+        s.pages_failed,
+        report.modules.join("+"),
+        report.browser
+    );
+    let sev: Vec<String> = s
+        .findings_by_severity
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    eprintln!(
+        "findings: {}",
+        if sev.is_empty() {
+            "none".into()
+        } else {
+            sev.join(" ")
+        }
+    );
+    let failing = report
+        .findings
+        .iter()
+        .map(|f| f.severity)
+        .max()
+        .is_some_and(|m| m >= args.fail_on);
+    Ok(if failing {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }

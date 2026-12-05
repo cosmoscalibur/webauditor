@@ -1,5 +1,6 @@
 //! Shared data model: findings, link verdicts and the versioned JSON report.
 
+pub mod dynamic;
 pub mod rules;
 
 use std::{fmt, str::FromStr};

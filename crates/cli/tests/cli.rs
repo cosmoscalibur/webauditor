@@ -366,3 +366,51 @@ fn browser_recheck_resolves_links_only_a_browser_can_fetch() {
         .count();
     assert_eq!(uncertain, 1);
 }
+
+#[test]
+fn dynamic_audits_a_page_in_the_browser() {
+    if auditor_browser::detect::find(None).is_err() {
+        eprintln!("skipped: no browser installed");
+        return;
+    }
+    let base = serve();
+    let out = auditor(
+        &[
+            "dynamic",
+            "--url",
+            &format!("{base}/clean"),
+            "--sample",
+            "1",
+            "--only",
+            "a11y,csp",
+            "--profile",
+            "desktop",
+            "--fail-on",
+            "high",
+        ],
+        None,
+    );
+    let report = json(&out);
+    assert_eq!(report["modules"], serde_json::json!(["csp", "a11y"]));
+    assert_eq!(
+        report["summary"]["pages_captured"],
+        1,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let found = rules(&report);
+    assert!(
+        found.contains(&"a11y-html-has-lang".to_string()),
+        "{found:?}"
+    );
+    assert!(found.contains(&"csp-absent".to_string()), "{found:?}");
+    // `html-has-lang` is serious (high), so the threshold is reached.
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn explain_documents_every_axe_rule_with_one_entry() {
+    let out = auditor(&["explain", "a11y-image-alt"], None);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("axe-core"));
+}

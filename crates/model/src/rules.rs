@@ -95,6 +95,108 @@ pub const RULES: &[Rule] = &[
         explanation: "The entry is ignored.",
     },
     Rule {
+        id: "perf-lcp",
+        severity: Severity::Warning,
+        summary: "Largest Contentful Paint is slow (lab).",
+        explanation: "Median of the runs under the declared profile. Indicative thresholds from web.dev: above 2.5 s is warning, above 4 s is high. Lab data in a throttled headless browser, never field data.",
+    },
+    Rule {
+        id: "perf-fcp",
+        severity: Severity::Warning,
+        summary: "First Contentful Paint is slow (lab).",
+        explanation: "Indicative thresholds: above 1.8 s is warning, above 3 s is high.",
+    },
+    Rule {
+        id: "perf-cls",
+        severity: Severity::Warning,
+        summary: "Cumulative Layout Shift is high (lab).",
+        explanation: "Largest session window of layout shifts without recent input. Indicative thresholds: above 0.1 is warning, above 0.25 is high. Missing image dimensions and late-loading fonts are the usual causes.",
+    },
+    Rule {
+        id: "perf-tbt",
+        severity: Severity::Warning,
+        summary: "Total Blocking Time is high (lab).",
+        explanation: "Sum of the part of each long task above 50 ms that starts after First Contentful Paint (Long Tasks API). It stands in for INP, which needs real interactions. Indicative thresholds: above 200 ms is warning, above 600 ms is high.",
+    },
+    Rule {
+        id: "perf-ttfb",
+        severity: Severity::Warning,
+        summary: "Time to First Byte is slow (lab).",
+        explanation: "Indicative thresholds: above 0.8 s is warning, above 1.8 s is high.",
+    },
+    Rule {
+        id: "perf-render-blocking",
+        severity: Severity::Low,
+        summary: "Scripts in the head block rendering.",
+        explanation: "Classic `<script src>` in `<head>` without `async` or `defer`. Warning when there are three or more.",
+    },
+    Rule {
+        id: "perf-lcp-lazy",
+        severity: Severity::High,
+        summary: "The LCP image is lazy-loaded.",
+        explanation: "`loading=\"lazy\"` delays the image that is the largest contentful paint. Remove it for above-the-fold images.",
+    },
+    Rule {
+        id: "perf-lcp-priority",
+        severity: Severity::Low,
+        summary: "The LCP image has no fetch priority hint or preload.",
+        explanation: "Add `fetchpriority=\"high\"` or a `<link rel=\"preload\" as=\"image\">` for the LCP image.",
+    },
+    Rule {
+        id: "perf-image-dimensions",
+        severity: Severity::Low,
+        summary: "Images without `width` and `height`.",
+        explanation: "The browser cannot reserve space before the image loads, which causes layout shifts. Warning when there are more than five.",
+    },
+    Rule {
+        id: "perf-font-display",
+        severity: Severity::Low,
+        summary: "`@font-face` rules without `font-display`.",
+        explanation: "Only same-origin stylesheets can be inspected; cross-origin ones are counted as skipped in the evidence.",
+    },
+    Rule {
+        id: "perf-third-party-weight",
+        severity: Severity::Warning,
+        summary: "A third party transfers a lot of data or makes many requests.",
+        explanation: "At least 200 KB or 15 requests from one registrable domain other than the page's. Measured in the capture used for the CSP inventory.",
+    },
+    Rule {
+        id: "perf-http1",
+        severity: Severity::Low,
+        summary: "The page or many of its own resources are served over HTTP/1.1.",
+        explanation: "HTTP/2 or HTTP/3 multiplex requests; HTTP/1.1 queues them.",
+    },
+    Rule {
+        id: "csp-violation",
+        severity: Severity::High,
+        summary: "The browser reported a Content Security Policy violation.",
+        explanation: "Reported by the browser itself while loading the page, grouped by disposition, directive and blocked source. `enforce` means the resource was blocked (high); `report` comes from a Report-Only policy or from a candidate policy given with `--csp-file` and is only a potential violation (low).",
+    },
+    Rule {
+        id: "csp-absent",
+        severity: Severity::Info,
+        summary: "The page is served without a Content Security Policy.",
+        explanation: "Neither a header nor a `<meta http-equiv>` policy was found. The resource inventory is still produced.",
+    },
+    Rule {
+        id: "unused-allowance",
+        severity: Severity::Info,
+        summary: "A host allowed by the CSP was not requested by any audited page.",
+        explanation: "Candidate only: it compares the allowed host sources with the resources observed on the sampled pages, so hosts used by pages or paths that were not visited look unused. Matching ignores nonces, hashes and `'strict-dynamic'`.",
+    },
+    Rule {
+        id: "a11y-<axe-rule>",
+        severity: Severity::Warning,
+        summary: "An accessibility rule of axe-core failed.",
+        explanation: "One rule id per axe rule, `a11y-` plus the axe id (for example `a11y-image-alt`). Severity follows the axe impact: minor is low, moderate is warning, serious is high, critical is error. `evidence` lists up to ten failing nodes with selector and HTML, and the help URL. axe-core runs in the loaded page; checks that need human review (`incomplete`) are only counted.",
+    },
+    Rule {
+        id: "page-not-captured",
+        severity: Severity::Warning,
+        summary: "The browser could not load the page.",
+        explanation: "Navigation error, timeout or browser failure; the evidence names it.",
+    },
+    Rule {
         id: "invalid-sitemap",
         severity: Severity::Error,
         summary: "A sitemap could not be parsed.",
@@ -103,7 +205,15 @@ pub const RULES: &[Rule] = &[
 ];
 
 pub fn get(id: &str) -> Option<&'static Rule> {
-    RULES.iter().find(|r| r.id == id)
+    RULES
+        .iter()
+        .find(|r| r.id == id)
+        // Every axe rule shares one documentation entry.
+        .or_else(|| {
+            id.starts_with("a11y-")
+                .then(|| RULES.iter().find(|r| r.id == "a11y-<axe-rule>"))
+                .flatten()
+        })
 }
 
 #[cfg(test)]
