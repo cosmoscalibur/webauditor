@@ -23,7 +23,14 @@ async fn handle(req: Request) -> Response {
             .body(Body::from(body))
             .unwrap()
     };
-    let blog = "<!doctype html><html lang=\"en\"><head><title>Post</title><script src=\"/app.js\"></script></head><body><main><h1>Post</h1><img src=\"/pic.png\"><p>text</p></main></body></html>".to_string();
+    // Posts a and b have an image without alt text; c and d do not: the problem is
+    // page-specific, so a sample of three posts disagrees and the stratum expands.
+    let blog = |alt: bool| {
+        format!(
+            "<!doctype html><html lang=\"en\"><head><title>Post</title><script src=\"/app.js\"></script></head><body><main><h1>Post</h1><img src=\"/pic.png\"{}><p>text</p></main></body></html>",
+            if alt { " alt=\"pic\"" } else { "" }
+        )
+    };
     match path.as_str() {
         "/sitemap.xml" => {
             let urls: String = [
@@ -37,7 +44,7 @@ async fn handle(req: Request) -> Response {
                 .body(Body::from(format!("<urlset>{urls}</urlset>")))
                 .unwrap()
         }
-        p if p.starts_with("/blog/") => html(blog),
+        p if p.starts_with("/blog/") => html(blog(!(p.ends_with("/a") || p.ends_with("/b")))),
         "/shop/x" => {
             let other = host.replace("127.0.0.1", "localhost");
             Response::builder()
@@ -109,8 +116,8 @@ async fn audits_sampled_pages_with_all_modules() {
     assert!(report.browser.contains("Chrome"), "{}", report.browser);
 
     // Strata: blog posts share a template; the shop page is another; /gone is a 404.
-    // Auto takes three blog posts; their critical a11y finding expands the stratum
-    // to the fourth.
+    // Auto takes three blog posts; they disagree about a critical finding, so the
+    // stratum expands to the fourth.
     let blog: Vec<_> = report
         .pages
         .iter()
@@ -145,9 +152,9 @@ async fn audits_sampled_pages_with_all_modules() {
 
     // Accessibility: axe ran on every page and found the missing alt text.
     let alt = by_rule(&report, "a11y-image-alt");
-    assert_eq!(alt.len(), 4, "one per blog post");
+    assert_eq!(alt.len(), 2, "posts a and b only");
     assert_eq!(alt[0].severity, Severity::Error);
-    assert!(blog[0].a11y.as_ref().unwrap().violations >= 1);
+    assert!(blog.iter().all(|p| p.a11y.is_some()));
 
     // CSP: the shop page blocks a cross-origin image and allows a host nobody uses.
     let violation = by_rule(&report, "csp-violation");

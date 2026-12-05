@@ -180,6 +180,25 @@ struct PageOutcome {
     observation: Option<Observation>,
 }
 
+/// Whether the sampled pages of a stratum disagree about serious problems
+/// (high or error findings). A problem every page shares belongs to the
+/// template and is already characterized; one that only some pages have is
+/// content-specific, so the rest of the stratum may hold more. At least two
+/// sampled pages are needed to tell.
+pub fn inconsistent_serious(per_page: &[Vec<&Finding>]) -> bool {
+    if per_page.len() < 2 {
+        return false;
+    }
+    let serious = |page: &Vec<&Finding>| -> BTreeSet<String> {
+        page.iter()
+            .filter(|f| f.severity >= Severity::High && f.rule_id != "page-not-captured")
+            .map(|f| f.rule_id.clone())
+            .collect()
+    };
+    let first = serious(&per_page[0]);
+    per_page[1..].iter().any(|p| serious(p) != first)
+}
+
 fn usable(c: &auditor_browser::PageCapture) -> Result<(), String> {
     if c.timed_out {
         return Err("timed out".into());
@@ -386,27 +405,27 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
         let outcome = audit_page(&driver, &cfg, &sel)
             .await
             .map_err(|e| driver.note().unwrap_or(e))?;
-        // One round of expansion: a stratum whose sample has a serious finding.
+        // One round of expansion, once the first round is done.
         if index == total_first_round {
-            let serious: HashSet<String> = outcomes
-                .iter()
-                .chain(std::iter::once(&outcome))
-                .filter(|o| {
-                    o.findings
-                        .iter()
-                        .any(|f| f.severity >= Severity::High && f.rule_id != "page-not-captured")
-                })
-                .map(|o| o.page.stratum.clone())
-                .collect();
+            let all: Vec<&PageOutcome> = outcomes.iter().chain(std::iter::once(&outcome)).collect();
             let taken: HashSet<String> = done.clone();
-            for s in strata.iter().filter(|s| serious.contains(&s.key)) {
-                if expanded_strata.insert(s.key.clone()) {
+            for s in &strata {
+                let sampled: Vec<&PageOutcome> = all
+                    .iter()
+                    .copied()
+                    .filter(|o| o.page.stratum == s.key)
+                    .collect();
+                let per_page: Vec<Vec<&Finding>> = sampled
+                    .iter()
+                    .map(|o| o.findings.iter().collect())
+                    .collect();
+                if inconsistent_serious(&per_page) && expanded_strata.insert(s.key.clone()) {
                     let more = sampling::expansion(s, &taken);
                     if !more.is_empty() {
                         say(
                             &cfg.progress,
                             format!(
-                                "stratum {} showed serious findings: auditing {} more pages",
+                                "stratum {} has page-specific serious findings: auditing {} more pages",
                                 s.key,
                                 more.len()
                             ),
@@ -484,4 +503,39 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
         inventory: inventory.finish(),
         findings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(rule: &str, severity: Severity) -> Finding {
+        finding(rule, severity, "u", String::new(), None, vec![], json!({}))
+    }
+
+    #[test]
+    fn expansion_needs_disagreement_between_sampled_pages() {
+        let lcp = f("perf-lcp", Severity::High);
+        let alt = f("a11y-image-alt", Severity::Error);
+        let low = f("perf-font-display", Severity::Low);
+        // Same serious findings everywhere: a template problem, no expansion.
+        assert!(!inconsistent_serious(&[
+            vec![&lcp, &low],
+            vec![&lcp],
+            vec![&lcp, &low]
+        ]));
+        // One page has a serious finding the others lack: expand.
+        assert!(inconsistent_serious(&[
+            vec![&lcp],
+            vec![&lcp, &alt],
+            vec![&lcp]
+        ]));
+        assert!(inconsistent_serious(&[vec![], vec![&alt]]));
+        // Low-severity differences do not count; neither does a lone page.
+        assert!(!inconsistent_serious(&[vec![&low], vec![]]));
+        assert!(!inconsistent_serious(&[vec![&alt]]));
+        // A page that could not be captured says nothing about the template.
+        let gone = f("page-not-captured", Severity::Error);
+        assert!(!inconsistent_serious(&[vec![&gone], vec![]]));
+    }
 }
