@@ -194,9 +194,8 @@ severity = "error"                   # default
 
 Matchers: `host` (exact, or `*.` for subdomains), `url` (glob on the normalized absolute URL), `path` (glob relative to scope), `regex` (linear-time engine). URLs are normalized before matching. If a URL matches both lists, `deny` wins.
 
-**Report and tooling**
+**Tooling**
 
-- The report has a `lists` section with the URLs skipped (`allow`) or matched (`deny`) per entry, so what was not verified is always visible.
 - `auditor lists check` validates syntax and reports entries present in both lists.
 - Entries can also come from files referenced in `auditor.toml` (one entry per line, `#` comments) so lists can be shared across projects.
 - Different from `[scope] exclude`: exclude means "do not crawl, parse or report this URL"; allow only skips link verification, deny only reports.
