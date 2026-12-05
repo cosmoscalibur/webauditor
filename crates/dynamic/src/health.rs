@@ -268,6 +268,45 @@ pub fn findings(url: &str, c: &PageCapture) -> Vec<Finding> {
         }
     }
 
+    // Controls that throw when clicked.
+    if let Some(results) = c.probe.as_ref().and_then(|p| p["results"].as_array()) {
+        let bad: Vec<&Value> = results
+            .iter()
+            .filter(|r| r["errors"].as_array().is_some_and(|e| !e.is_empty()))
+            .collect();
+        if !bad.is_empty() {
+            let first = &bad[0];
+            out.push(finding(
+                "runtime-click-error",
+                Severity::High,
+                url,
+                format!(
+                    "{} control(s) throw an error when clicked, for example \"{}\": {}",
+                    bad.len(),
+                    first["text"].as_str().unwrap_or(first["selector"].as_str().unwrap_or("")),
+                    first["errors"][0]["message"].as_str().unwrap_or("").chars().take(120).collect::<String>()
+                ),
+                Some("Reproduce the click with the console open and fix the handler; it likely assumes an element that is not there.".into()),
+                bad.iter()
+                    .take(MAX_OCCURRENCES)
+                    .map(|r| {
+                        occ(
+                            url,
+                            r["selector"].as_str().unwrap_or("control"),
+                            r["errors"][0]["line"].as_u64().filter(|l| *l > 0),
+                            format!(
+                                "{} — {}",
+                                r["text"].as_str().unwrap_or(""),
+                                r["errors"][0]["message"].as_str().unwrap_or("")
+                            ),
+                        )
+                    })
+                    .collect(),
+                json!({ "engine": "browser", "clicked": c.probe.as_ref().map(|p| p["clicked"].clone()), "failing": bad.len() }),
+            ));
+        }
+    }
+
     // The browser's own issues.
     let mut mixed: Vec<(String, bool)> = Vec::new();
     let mut deprecations: Vec<String> = Vec::new();
@@ -426,6 +465,29 @@ mod tests {
                 .message
                 .contains("UnloadHandler")
         );
+    }
+
+    #[test]
+    fn a_control_that_throws_when_clicked_is_high() {
+        let c = PageCapture {
+            probe: Some(json!({"clicked": 3, "results": [
+                {"selector": "div > div.copy-button", "text": "Copiar", "errors": [{"type": "exception", "message": "Cannot set properties of null (setting 'textContent')", "source": "https://s.example/", "line": 12}]},
+                {"selector": "button.ok", "text": "Abrir", "errors": []},
+            ]})),
+            ..Default::default()
+        };
+        let f = findings("https://s.example/", &c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].rule_id.as_str(), f[0].severity),
+            ("runtime-click-error", Severity::High)
+        );
+        assert!(
+            f[0].message.contains("Copiar") && f[0].message.contains("textContent"),
+            "{}",
+            f[0].message
+        );
+        assert_eq!(f[0].occurrences[0].line, Some(12));
     }
 
     #[test]

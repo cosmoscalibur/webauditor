@@ -186,6 +186,7 @@ enum StaticModule {
     Inventory,
     Scripts,
     Html,
+    Anchors,
 }
 
 #[derive(Args)]
@@ -206,7 +207,7 @@ struct StaticArgs {
     #[arg(long)]
     ignore_robots: bool,
     /// Modules to run.
-    #[arg(long, value_delimiter = ',', default_values = ["a11y", "inventory", "scripts", "html"])]
+    #[arg(long, value_delimiter = ',', default_values = ["a11y", "inventory", "scripts", "html", "anchors"])]
     only: Vec<StaticModule>,
     /// Candidate CSP evaluated as report-only against every page.
     #[arg(long)]
@@ -651,6 +652,11 @@ fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
             .push(Arc::new(auditor_static::InventoryAnalyzer::new(
                 candidate.as_deref(),
             )));
+    }
+    if args.only.contains(&StaticModule::Anchors) {
+        audit
+            .analyzers
+            .push(Arc::new(auditor_static::AnchorsAnalyzer::default()));
     }
     if args.only.contains(&StaticModule::Html) {
         audit

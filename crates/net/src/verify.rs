@@ -421,17 +421,18 @@ impl Verifier {
         }
         let walk = self.walk(url, Mode::Get(max_body), &conditional).await;
         if walk.not_modified
-            && let (Some(c), Some(e)) = (cache, entry) {
-                c.stats.revalidated.fetch_add(1, Ordering::Relaxed);
-                c.put(
-                    url,
-                    &Entry {
-                        fetched_at: now(),
-                        ..e.clone()
-                    },
-                );
-                return from_entry(&e);
-            }
+            && let (Some(c), Some(e)) = (cache, entry)
+        {
+            c.stats.revalidated.fetch_add(1, Ordering::Relaxed);
+            c.put(
+                url,
+                &Entry {
+                    fetched_at: now(),
+                    ..e.clone()
+                },
+            );
+            return from_entry(&e);
+        }
         let final_url = walk.final_url.clone();
         let ok = walk.outcome == Outcome::Ok;
         let headers = walk.headers.clone();

@@ -4,6 +4,7 @@
 //! see the same pages, and the same rules, as the link audit.
 
 pub mod a11y;
+pub mod anchors;
 pub mod aria;
 pub mod common;
 pub mod html_rules;
@@ -14,6 +15,7 @@ use auditor_html::dom::parse;
 use auditor_model::Finding;
 use auditor_net::analyze::{PageAnalyzer, PageInfo};
 
+pub use anchors::AnchorsAnalyzer;
 pub use html_rules::HtmlAnalyzer;
 pub use inventory::InventoryAnalyzer;
 pub use scripts::{MarkerRule, ScriptsAnalyzer};

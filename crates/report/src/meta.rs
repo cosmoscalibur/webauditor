@@ -7,7 +7,8 @@ pub fn category(rule: &str) -> &'static str {
     match rule {
         "broken-link" | "redirect" | "uncertain-link" | "denied-reference" | "host-unverified"
         | "insecure-link" | "http-outdated" | "scheme-mismatch" | "scope-plain-http"
-        | "tls-error" | "invalid-sitemap" | "page-not-captured" => "Links and protocol",
+        | "tls-error" | "invalid-sitemap" | "page-not-captured" | "broken-anchor"
+        | "html-empty-anchor" => "Links and protocol",
         "csp-violation" | "csp-absent" | "csp-static-blocked" | "unused-allowance" => {
             "Content Security Policy"
         }

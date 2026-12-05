@@ -101,9 +101,10 @@ pub fn parse(xml: &str) -> Result<Sitemap, String> {
                     in_lastmod = false;
                     lastmod = Some(lastmod_text.trim().to_string()).filter(|l| !l.is_empty());
                 } else if matches!(e.local_name().as_ref(), "url" | "sitemap")
-                    && let (Some(l), true) = (lastmod.take(), locs.len() > entry_start) {
-                        locs[entry_start].lastmod = Some(l);
-                    }
+                    && let (Some(l), true) = (lastmod.take(), locs.len() > entry_start)
+                {
+                    locs[entry_start].lastmod = Some(l);
+                }
             }
             Event::Eof => break,
             _ => {}

@@ -110,9 +110,10 @@ pub fn detect(url: &Url) -> Option<Library> {
                     version = Some(v.to_string());
                 }
             } else if seg == id
-                && let Some(next) = segs.get(i + 1).filter(|n| looks_like_version(n)) {
-                    version = Some(next.clone());
-                }
+                && let Some(next) = segs.get(i + 1).filter(|n| looks_like_version(n))
+            {
+                version = Some(next.clone());
+            }
         }
     }
     if version.is_none() {

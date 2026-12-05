@@ -190,10 +190,10 @@ impl PageAnalyzer for HtmlAnalyzer {
                     if https
                         && attr("src")
                             .and_then(resolved)
-                            .is_some_and(|u| u.scheme() == "http")
-                    => {
-                        mixed_passive.push(e);
-                    }
+                            .is_some_and(|u| u.scheme() == "http") =>
+                {
+                    mixed_passive.push(e);
+                }
                 _ => {}
             }
         }
@@ -243,15 +243,15 @@ impl PageAnalyzer for HtmlAnalyzer {
             && dom
                 .attr(img, "loading")
                 .is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
-            {
-                push(
-                    "html-lcp-lazy",
-                    Severity::Warning,
-                    "The first image on the page is lazy-loaded".into(),
-                    "Remove loading=\"lazy\" from the image at the top of the page; it is usually the LCP element.",
-                    &[img],
-                );
-            }
+        {
+            push(
+                "html-lcp-lazy",
+                Severity::Warning,
+                "The first image on the page is lazy-loaded".into(),
+                "Remove loading=\"lazy\" from the image at the top of the page; it is usually the LCP element.",
+                &[img],
+            );
+        }
 
         // SEO basics.
         let head_nodes: Vec<NodeId> = dom.find_all("html").take(1).collect();

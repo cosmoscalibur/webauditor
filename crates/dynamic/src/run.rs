@@ -394,6 +394,7 @@ async fn inspect_phase(
             kind: CaptureKind::Inspect {
                 axe: cfg.a11y,
                 candidate_csp: candidate.clone(),
+                probe: cfg.health,
             },
             timeout: cfg.capture_timeout,
             quiet: Duration::from_millis(1500),

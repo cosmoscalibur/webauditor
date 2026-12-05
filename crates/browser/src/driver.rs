@@ -23,7 +23,7 @@ use url::Url;
 
 use crate::{
     chromium::{ChromiumOptions, Mode, Session, launch},
-    page_js::{AXE, AXE_RUN},
+    page_js::{AXE, AXE_RUN, PROBE},
 };
 
 /// Declared network and CPU profile of a performance run.
@@ -91,6 +91,8 @@ pub enum CaptureKind {
         axe: bool,
         /// Injected as `Content-Security-Policy-Report-Only` on every document.
         candidate_csp: Option<String>,
+        /// Click the page's controls afterwards and report the errors they raise.
+        probe: bool,
     },
 }
 
@@ -132,6 +134,8 @@ pub struct PageCapture {
     /// `Audits.issueAdded` params of CSP issues.
     pub csp_issues: Vec<Value>,
     pub axe: Option<Value>,
+    /// Result of `PROBE`: `{clicked, skipped, blocked, results: [{selector, text, errors}]}`.
+    pub probe: Option<Value>,
     /// `Audits.issueAdded` params of mixed content and deprecation issues.
     pub other_issues: Vec<Value>,
     /// `{"js": [{url, total, unused}], "css": [...]}` in bytes; `None` when not measured.
@@ -207,10 +211,10 @@ pub fn css_coverage(rule_usage: &Value, events: &[(String, Value)]) -> Vec<(Stri
             h["styleSheetId"].as_str(),
             h["sourceURL"].as_str(),
             h["length"].as_u64(),
-        )
-            && url.starts_with("http") {
-                sheets.insert(id, (url, len, 0));
-            }
+        ) && url.starts_with("http")
+        {
+            sheets.insert(id, (url, len, 0));
+        }
     }
     for r in rule_usage.as_array().into_iter().flatten() {
         if !r["used"].as_bool().unwrap_or(false) {
@@ -577,6 +581,13 @@ async fn capture(s: &mut Session, req: &CaptureRequest) -> Result<PageCapture, S
             eval_string(s.browser.evaluate_script(AXE, false).await)?;
             let report = eval_string(s.browser.evaluate_script(AXE_RUN, true).await)?;
             out.axe = report.and_then(|t| serde_json::from_str(&t).ok());
+        }
+        // Last, because clicking changes the page. A click that navigates away loses the answer.
+        if let CaptureKind::Inspect { probe: true, .. } = &req.kind {
+            out.probe = eval_string(s.browser.evaluate_script(PROBE, true).await)
+                .ok()
+                .flatten()
+                .and_then(|t| serde_json::from_str(&t).ok());
         }
     }
     let _ = s.browser.disable_request_interception().await;

@@ -521,6 +521,24 @@ pub const RULES: &[Rule] = &[
         explanation: "From the browser's own issue log; the evidence names the features.",
     },
     Rule {
+        id: "broken-anchor",
+        severity: Severity::Warning,
+        summary: "A link points to an anchor (`#id`) that does not exist.",
+        explanation: "Checked against the ids and `<a name>` of the page; for links to other pages of the crawl, against that page's ids once the crawl finishes. Fragments that routers or text directives use (`#!`, `#/`, `#:~:`) and `#top` are ignored. Links to pages outside the crawl cannot be checked.",
+    },
+    Rule {
+        id: "html-empty-anchor",
+        severity: Severity::Warning,
+        summary: "A link goes to `#` (or `javascript:void(0)`) and nothing on the page seems to handle it.",
+        explanation: "Heuristic: the link has no role, ARIA state, `data-*` attribute, `onclick`, page-builder widget class, and no inline script names its id or classes. A script loaded from a file may still handle it, so check the click; if it does nothing, point the link to a section or make it a real button.",
+    },
+    Rule {
+        id: "runtime-click-error",
+        severity: Severity::High,
+        summary: "Clicking a button or link throws a script error.",
+        explanation: "Found by clicking up to 25 visible buttons, role=button elements, pointer-cursor elements and `#` links on the loaded page, one after another. Side effects are blocked while it runs: non-GET requests, beacons, `window.open` and form submissions never leave the page, and elements that look destructive (log out, delete, pay, submit, download) are skipped. Evidence names the element and the error.",
+    },
+    Rule {
         id: "a11y-<axe-rule>",
         severity: Severity::Warning,
         summary: "An accessibility rule of axe-core failed.",

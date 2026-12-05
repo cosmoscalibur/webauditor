@@ -149,3 +149,86 @@ axe.run(document, { resultTypes: ['violations', 'incomplete', 'passes', 'inappli
   })
 )
 "#;
+
+/// Clicks a bounded number of safe-looking controls and reports the script
+/// errors each click raised. Side effects are blocked while it runs.
+pub const PROBE: &str = r#"
+(async () => {
+  const a = window.__auditor;
+  if (!a) return JSON.stringify({ clicked: 0, results: [], skipped: 0, unavailable: true });
+  const danger = /(log ?out|sign ?out|cerrar sesi|salir|delete|eliminar|borrar|remove|quitar|pagar|\bpay\b|comprar|\bbuy\b|checkout|submit|enviar|download|descargar|unsubscribe|cancel|compartir|\bshare\b)/i;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Nothing may leave the page while the controls are exercised.
+  const blocked = [];
+  const origFetch = window.fetch;
+  window.fetch = function (input, init) {
+    const m = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+    if (m !== 'GET' && m !== 'HEAD') { blocked.push(m); return new Promise(() => {}); }
+    return origFetch.apply(this, arguments);
+  };
+  const origOpen = XMLHttpRequest.prototype.open, origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m) { this.__m = String(m || 'GET').toUpperCase(); return origOpen.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function () {
+    if (this.__m && this.__m !== 'GET' && this.__m !== 'HEAD') { blocked.push(this.__m); return; }
+    return origSend.apply(this, arguments);
+  };
+  navigator.sendBeacon = () => true;
+  window.open = () => null;
+  document.addEventListener('submit', (e) => e.preventDefault(), true);
+  const describe = (n) => {
+    const part = (e) => {
+      let s = e.tagName.toLowerCase();
+      if (e.id) return s + '#' + e.id;
+      if (e.classList && e.classList[0]) s += '.' + e.classList[0];
+      return s;
+    };
+    const parts = []; let e = n;
+    for (let i = 0; e && e.tagName && i < 3; i++, e = e.parentElement) parts.unshift(part(e));
+    return parts.join(' > ');
+  };
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  };
+  const label = (el) => (el.getAttribute('aria-label') || el.textContent || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  const seen = new Set(), picked = [];
+  let skipped = 0;
+  for (const el of document.querySelectorAll('body *')) {
+    const tag = el.tagName.toLowerCase();
+    if (['script', 'style', 'svg', 'path', 'input', 'select', 'textarea', 'option', 'form', 'iframe'].includes(tag)) continue;
+    let candidate = false;
+    if (tag === 'a') {
+      const href = (el.getAttribute('href') || '').trim();
+      candidate = href === '#' || href.startsWith('#') || /^javascript:/i.test(href);
+    } else if (tag === 'button' || el.getAttribute('role') === 'button') {
+      candidate = true;
+    } else {
+      const cs = getComputedStyle(el);
+      // The topmost element showing a pointer cursor is the one that handles the click.
+      candidate = cs.cursor === 'pointer' && !(el.parentElement && getComputedStyle(el.parentElement).cursor === 'pointer');
+    }
+    if (!candidate || el.disabled || el.closest('form, nav a, [aria-hidden=true]') || !visible(el)) continue;
+    if ((el.getAttribute('type') || '').match(/^(submit|reset)$/i)) continue;
+    const text = label(el);
+    const fingerprint = describe(el) + '|' + text.slice(0, 30);
+    if (seen.has(fingerprint)) continue;
+    seen.add(fingerprint);
+    if (danger.test(text + ' ' + el.id + ' ' + el.className + ' ' + (el.getAttribute('href') || ''))) { skipped++; continue; }
+    picked.push([el, text]);
+    if (picked.length >= 25) break;
+  }
+  const results = [];
+  for (const [el, text] of picked) {
+    const before = a.errors.length, hash = location.hash;
+    try { el.click(); } catch (e) { a.errors.push({ type: 'exception', message: String(e && e.message || e).slice(0, 300), source: null, line: null }); }
+    await sleep(150);
+    results.push({
+      selector: describe(el), text,
+      errors: a.errors.slice(before).map((e) => ({ type: e.type, message: e.message, source: e.source, line: e.line })),
+      hashChange: location.hash !== hash ? location.hash : null,
+    });
+  }
+  return JSON.stringify({ clicked: picked.length, skipped, blocked: blocked.length, results });
+})()
+"#;

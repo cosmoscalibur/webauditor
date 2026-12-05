@@ -50,6 +50,15 @@ async fn handle(req: Request) -> Response {
         "/coverage" => page(
             r#"<!doctype html><html><head><title>c</title><link rel="stylesheet" href="/c.css"><script src="/c.js"></script></head><body><p class="used">x</p></body></html>"#,
         ),
+        "/probe" => page(
+            r#"<!doctype html><html><head><title>p</title></head><body>
+<div class="chat-box copy-button" style="cursor:pointer"><p class="copy-button copy-button__text">Copiar</p></div>
+<script>document.querySelectorAll('.copy-button').forEach(function (el) { el.addEventListener('click', function () { var t = el.closest('.copy-button__text'); t.textContent = 'Copiado'; }); });</script>
+<button id="ok">Abrir</button><script>document.getElementById('ok').addEventListener('click', function () { window.opened = 1; });</script>
+<button id="out">Cerrar sesión</button><script>document.getElementById('out').addEventListener('click', function () { throw new Error('must not be clicked'); });</script>
+<button id="save">Guardar cambios</button><script>document.getElementById('save').addEventListener('click', function () { fetch('/api', { method: 'POST', body: 'x' }); });</script>
+</body></html>"#,
+        ),
         "/c.css" => Response::builder()
             .header(header::CONTENT_TYPE, "text/css")
             .body(Body::from(".used{color:red}.never-matches-anything{color:blue;margin:1px 2px 3px 4px}.also-unused{padding:10px}"))
@@ -186,6 +195,7 @@ async fn csp_violations_and_headers_are_captured() {
             CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: None,
+                probe: false,
             },
         ))
         .await
@@ -230,6 +240,7 @@ async fn a_candidate_policy_is_evaluated_as_report_only() {
             CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: Some("script-src 'none'; img-src 'self'".into()),
+                probe: false,
             },
         ))
         .await
@@ -260,6 +271,7 @@ async fn axe_reports_accessibility_violations() {
             CaptureKind::Inspect {
                 axe: true,
                 candidate_csp: None,
+                probe: false,
             },
         ))
         .await
@@ -287,6 +299,7 @@ async fn inspection_measures_unused_script_and_style_bytes() {
             CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: None,
+                probe: false,
             },
         ))
         .await
@@ -310,5 +323,49 @@ async fn inspection_measures_unused_script_and_style_bytes() {
         css["unused"].as_u64().unwrap() > 0
             && css["unused"].as_u64().unwrap() < css["total"].as_u64().unwrap(),
         "{css}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probing_finds_controls_that_throw_and_leaves_risky_ones_alone() {
+    let Some(driver) = driver() else { return };
+    let base = serve().await;
+    let capture = driver
+        .capture(request(
+            base.join("/probe").unwrap(),
+            CaptureKind::Inspect {
+                axe: false,
+                candidate_csp: None,
+                probe: true,
+            },
+        ))
+        .await
+        .unwrap();
+    let probe = capture.probe.expect("the probe ran");
+    let results = probe["results"].as_array().unwrap();
+    let broken: Vec<_> = results
+        .iter()
+        .filter(|r| !r["errors"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(broken.len(), 1, "{probe}");
+    assert!(
+        broken[0]["selector"].as_str().unwrap().contains("chat-box"),
+        "{probe}"
+    );
+    assert!(
+        broken[0]["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("null"),
+        "{probe}"
+    );
+    // The destructive-looking control was skipped, not clicked.
+    assert!(probe["skipped"].as_u64().unwrap() >= 1, "{probe}");
+    // A write request made by a click never reached the server.
+    assert_eq!(probe["blocked"], 1, "{probe}");
+    assert!(
+        results
+            .iter()
+            .any(|r| r["text"] == "Abrir" && r["errors"].as_array().unwrap().is_empty())
     );
 }

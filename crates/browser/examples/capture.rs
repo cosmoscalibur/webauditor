@@ -20,6 +20,7 @@ async fn main() {
             kind: CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: candidate,
+                probe: false,
             },
             timeout: Duration::from_secs(30),
             quiet: Duration::from_millis(800),

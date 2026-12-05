@@ -273,14 +273,15 @@ fn build_groups(inputs: &[Input]) -> (Vec<Group>, usize, usize) {
             a.findings += 1;
             a.severity = a.severity.max(f.severity);
             if a.examples.len() < EXAMPLES
-                && let Some(o) = f.occurrences.first() {
-                    a.examples.push(Example {
-                        page: o.page.clone(),
-                        element: o.element.clone(),
-                        snippet: o.text.clone().unwrap_or_default(),
-                        line: o.line,
-                    });
-                }
+                && let Some(o) = f.occurrences.first()
+            {
+                a.examples.push(Example {
+                    page: o.page.clone(),
+                    element: o.element.clone(),
+                    snippet: o.text.clone().unwrap_or_default(),
+                    line: o.line,
+                });
+            }
         }
     }
     let mut groups: Vec<Group> = acc
