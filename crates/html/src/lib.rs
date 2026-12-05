@@ -285,6 +285,13 @@ fn start_tag(
             if let Some(href) = attr(attrs, "href") {
                 let rel = attr(attrs, "rel").unwrap_or("").to_ascii_lowercase();
                 let rels: Vec<&str> = rel.split_whitespace().collect();
+                // Resource hints name an origin to warm up, not a resource to fetch.
+                if rels
+                    .iter()
+                    .any(|r| matches!(*r, "preconnect" | "dns-prefetch"))
+                {
+                    return TokenSinkResult::Continue;
+                }
                 let kind = if rels.contains(&"canonical") {
                     RefKind::Canonical
                 } else if rels.contains(&"alternate") && attr(attrs, "hreflang").is_some() {
@@ -494,6 +501,14 @@ mod tests {
         let html = r#"<script src="a.js"><a href="/lost">x</a>"#;
         let e = extract(html);
         assert_eq!(raws(&e), vec!["a.js"]);
+    }
+
+    #[test]
+    fn origin_hints_are_not_references() {
+        let e = extract(
+            r#"<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="dns-prefetch preconnect" href="https://x.example"><link rel="preload" href="/a.css" as="style">"#,
+        );
+        assert_eq!(raws(&e), vec!["/a.css"]);
     }
 
     #[test]

@@ -14,13 +14,13 @@ pub const RULES: &[Rule] = &[
         id: "broken-link",
         severity: Severity::Error,
         summary: "A link or sitemap entry points to something that does not exist.",
-        explanation: "The URL answered 404, 410, 500, 502 or 504, the host does not exist (NXDOMAIN), the connection was refused, or the redirect chain loops or is too long. Server errors are retried twice before they are reported. On hosts of the audited scope, any status other than 2xx/3xx is reported here. `evidence` holds every request made and the redirect chain.",
+        explanation: "The URL answered 404, 410, 500, 502 or 504, the host does not exist (NXDOMAIN), the connection was refused, or the redirect chain loops or is too long. Server errors are retried twice before they are reported. On hosts of the audited scope, any status other than 2xx/3xx is reported here. `evidence` holds every request made and the redirect chain. `preconnect` and `dns-prefetch` link hints are not references, and the Cloudflare email-protection link (`/cdn-cgi/l/email-protection`) is skipped because scripts rewrite it.",
     },
     Rule {
         id: "tls-error",
         severity: Severity::Warning,
         summary: "The certificate of an https URL failed validation.",
-        explanation: "Subtypes: `tls-expired`, `tls-hostname-mismatch`, `tls-untrusted` (unknown issuer or broken chain). Link verification never skips TLS validation. A certificate can be trusted for the run with `--cacert`.",
+        explanation: "Subtypes: `tls-expired`, `tls-hostname-mismatch`, `tls-untrusted` (unknown issuer or incomplete chain). Link verification never skips TLS validation. A certificate can be trusted for the run with `--cacert`. Note that some browsers repair an incomplete chain by downloading the missing intermediate certificate, so visitors may not notice a `tls-untrusted` server that curl and other clients reject.",
     },
     Rule {
         id: "uncertain-link",

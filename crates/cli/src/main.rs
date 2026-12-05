@@ -178,6 +178,7 @@ fn audit_config(args: &LinksArgs, loaded: &Loaded) -> Result<AuditConfig, String
     );
     let lists = build_lists(loaded, &args.lists.allow, &args.lists.deny)?;
     let mut audit = AuditConfig::new(Arc::new(Policy::new(lists, scope)));
+    audit.progress = Some(Arc::new(|line| eprintln!("{line}")));
     for s in args.sitemap.iter().chain(&cfg.seeds.sitemaps) {
         audit.sitemaps.push(parse_http_url(s, "sitemap")?);
     }

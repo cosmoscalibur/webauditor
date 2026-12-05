@@ -3,7 +3,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     net::{Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use auditor_html::{RefKind, Resolved, extract, resolve};
@@ -30,6 +33,23 @@ const ROBOTS_AGENT: &str = "webauditor";
 const MAX_SITEMAP_DEPTH: usize = 3;
 const LONG_CHAIN: usize = 3;
 
+/// Links that are not requests to a server but are rewritten by scripts in the
+/// browser, so a plain request would report a false 404.
+const BUILTIN_SKIPS: &[(&str, &str)] = &[(
+    "/cdn-cgi/l/email-protection",
+    "built-in: email obfuscation link resolved by JavaScript",
+)];
+
+fn builtin_skip(url: &Url) -> Option<&'static str> {
+    BUILTIN_SKIPS
+        .iter()
+        .find(|(path, _)| url.path() == *path)
+        .map(|(_, reason)| *reason)
+}
+
+/// Receives human-readable progress lines.
+pub type Progress = Arc<dyn Fn(String) + Send + Sync>;
+
 pub struct AuditConfig {
     pub policy: Arc<Policy>,
     pub sitemaps: Vec<Url>,
@@ -41,6 +61,7 @@ pub struct AuditConfig {
     pub client: ClientOptions,
     pub concurrency: usize,
     pub max_page_bytes: usize,
+    pub progress: Option<Progress>,
 }
 
 impl AuditConfig {
@@ -56,6 +77,7 @@ impl AuditConfig {
             client: ClientOptions::default(),
             concurrency: 16,
             max_page_bytes: 5 * 1024 * 1024,
+            progress: None,
         }
     }
 }
@@ -175,6 +197,20 @@ fn describe(rec: &LinkRecord) -> String {
     match rec.status {
         Some(code) => format!("HTTP {code} ({sub})"),
         None => sub.to_string(),
+    }
+}
+
+fn say(progress: &Option<Progress>, message: String) {
+    if let Some(p) = progress {
+        p(message);
+    }
+}
+
+/// Reports every 100th completed item of a phase.
+fn tick(progress: &Option<Progress>, label: &str, done: &AtomicUsize, total: usize) {
+    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_multiple_of(100) || n == total {
+        say(progress, format!("{label}: {n}/{total}"));
     }
 }
 
@@ -333,26 +369,37 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
         to_fetch.push(url);
     }
     let max_body = cfg.max_page_bytes;
-    let mut fetched: Vec<(Url, crate::verify::PageFetch)> = stream::iter(to_fetch)
-        .map(|u| {
-            let v = &verifier;
-            async move {
-                let page = v.fetch_page(&u, max_body).await;
-                (u, page)
-            }
-        })
-        .buffer_unordered(conc)
-        .collect()
-        .await;
+    say(
+        &cfg.progress,
+        format!("sitemaps: {} pages to analyze", to_fetch.len()),
+    );
+    let page_total = to_fetch.len();
+    let page_done = AtomicUsize::new(0);
+    // References are extracted as each page arrives so that bodies are not kept.
+    let mut fetched: Vec<(Url, LinkRecord, Url, Option<auditor_html::Extraction>)> =
+        stream::iter(to_fetch)
+            .map(|u| {
+                let v = &verifier;
+                let (progress, done) = (&cfg.progress, &page_done);
+                async move {
+                    let page = v.fetch_page(&u, max_body).await;
+                    let extraction = page.body.as_deref().map(extract);
+                    tick(progress, "pages", done, page_total);
+                    (u, page.record, page.final_url, extraction)
+                }
+            })
+            .buffer_unordered(conc)
+            .collect()
+            .await;
     // Completion order is not deterministic; processing order must be.
     fetched.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     let mut pages_analyzed = 0;
-    for (url, page) in fetched {
-        records.insert(url.to_string(), page.record.clone());
-        let Some(body) = page.body else { continue };
+    for (url, record, page_url, extraction) in fetched {
+        records.insert(url.to_string(), record);
+        let Some(extraction) = extraction else {
+            continue;
+        };
         pages_analyzed += 1;
-        let extraction = extract(&body);
-        let page_url = page.final_url;
         let page_https = page_url.scheme() == "https";
         for r in extraction.refs {
             let occ = Occurrence {
@@ -417,7 +464,9 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
                 );
             }
             Decision::None => {
-                if cfg.no_external && !scope.contains(&entry.url) {
+                if let Some(reason) = builtin_skip(&entry.url) {
+                    records.insert(key.clone(), skipped(&entry.url, reason.into()));
+                } else if cfg.no_external && !scope.contains(&entry.url) {
                     records.insert(key.clone(), skipped(&entry.url, "no-external".into()));
                 } else {
                     todo.push(entry.url.clone());
@@ -425,11 +474,19 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
             }
         }
     }
+    say(
+        &cfg.progress,
+        format!("links: {} unique URLs to verify", todo.len()),
+    );
+    let link_total = todo.len();
+    let link_done = AtomicUsize::new(0);
     let verified: Vec<(Url, LinkRecord)> = stream::iter(todo)
         .map(|u| {
             let v = &verifier;
+            let (progress, done) = (&cfg.progress, &link_done);
             async move {
                 let rec = v.verify(&u).await;
+                tick(progress, "links", done, link_total);
                 (u, rec)
             }
         })
@@ -913,6 +970,15 @@ mod tests {
         assert!(f.iter().all(|f| f.rule_id != "scheme-mismatch"));
         // Right scheme, right scope: nothing.
         assert!(run_static("https://example.org/page", None, true).is_empty());
+    }
+
+    #[test]
+    fn builtin_skips_match_exact_paths_only() {
+        let skip = |u: &str| builtin_skip(&Url::parse(u).unwrap()).is_some();
+        assert!(skip("https://any.example/cdn-cgi/l/email-protection"));
+        assert!(skip("https://any.example/cdn-cgi/l/email-protection?x=1"));
+        assert!(!skip("https://any.example/cdn-cgi/l/other"));
+        assert!(!skip("https://any.example/email-protection"));
     }
 
     #[test]

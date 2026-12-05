@@ -77,7 +77,8 @@ Targets: Linux, Windows, macOS (x86_64 + aarch64 on macOS). Native only: **no WA
 - Backends: Chromium/Chrome/Edge via **CDP direct (no chromedriver)**; Firefox via **WebDriver BiDi direct (no geckodriver)**.
 - Canonical performance metrics are **Chromium only**: throttling is a CDP feature, CLS (Layout Instability API) is not supported in Firefox.
 - Candidate library: **rustenium** (MIT; WebDriver BiDi + CDP; Chrome and Firefox). Per its listing, Chrome uses chromedriver for BiDi and connects directly only for CDP → for Chrome always use CDP. Unverified: raw/arbitrary CDP commands and events, Firefox BiDi without geckodriver, maturity (version 1.1.10 seen; no history/usage checked).
-- Fallback for raw CDP: **cdp-lite** (MIT, minimal Tokio CDP client).
+- Fallback for raw CDP: **cdp-lite** (MIT, minimal Tokio CDP client). Not needed after the spike.
+- **Spike result** (`docs/SPIKE-BROWSER.md`, recommendation pending owner confirmation): rustenium over CDP passes acceptance items 1–4 (no chromedriver, no download when the binary path is given); Firefox over BiDi without geckodriver passes item 5 with a workaround. Recommended: rustenium for Chromium now and Firefox in phase 7, one backend for the link recheck and the dynamic modules. browser_oxide is not recommended: its purpose is stealth fingerprinting (conflicts with section 2), it has no plain `http`, no custom CA, no HTTP status on `Page`, and it failed to navigate reliably in the spike.
 - Browser is **never bundled**: auto-detected or `--browser-path`. Verify that rustenium's browser auto-download can be disabled.
 
 ### 6.2 Resource inventory: `done` / `pending`
@@ -237,7 +238,7 @@ auditor/
 
 | # | Phase | Done when |
 |---|---|---|
-| 0 | **Pre-checks** (a) license of the retire.js database — if not open source, drop the JS audit; (b) rustenium spike; (c) rustenium builds on the 3 OSes | Written verdict per item; backend chosen |
+| 0 | **Pre-checks** (a) license of the retire.js database — if not open source, drop the JS audit; (b) rustenium spike (done, see `docs/SPIKE-BROWSER.md`); (c) rustenium builds on the 3 OSes (Linux only so far) | Written verdict per item; backend chosen |
 | 0d | **Third-party rejection check:** against a few well-known hosts that reject automated requests, record the statuses returned to the static client (browser-style User-Agent) and to a real browser | Written verdict on the `uncertain` status set and on the usefulness of the browser recheck; observed statuses added as fixtures |
 | 1 | **Core:** `Finding` model, config, CLI, `static` crawler with cache, auth/TLS/resolve | Crawl a local fixtures site incl. an authenticated page and a `--resolve` target; `policy` crate (normalization, allow/deny, `lists check`) green; per-host rate limit and circuit breaker tested |
 | 2 | **Headers + CSP evaluator** | CSP suite green; headers report on fixtures matches golden |
@@ -282,24 +283,28 @@ The scripts that motivated this tool (not available in the new repo). Reproduce 
 1. **License of the project** (suggested: MIT/Apache-2.0 dual) — depends on phase 0(a) and on the MPL-2.0 terms of axe-core when embedded.
 2. **Project name** — not decided.
 3. **Resource classification** — currently out of v1; revisit only as a separate opt-in feature with dated, visibly-versioned data.
-4. **Rustenium vs cdp-lite for Chromium** — default: rustenium if the spike passes, otherwise cdp-lite; rustenium stays the candidate for Firefox.
+4. **Browser backend** — spike done: rustenium for Chromium (CDP) and later Firefox (BiDi); cdp-lite not needed; browser_oxide not recommended (`docs/SPIKE-BROWSER.md`). Pending owner confirmation, including whether a stealth backend should exist at all as an off-by-default feature.
 5. **Allow/deny for other modules** — undefined. JS audit lists would be keyed by library name and version (not by URL); performance, compression and inventory may need their own. Design when phase 5 starts; until then no module besides link verification and `deny` reference matching consults the lists.
 
 ## 12. Facts verified vs. not verified
 
 Verified (web search, this session): rustenium is MIT and covers BiDi + CDP for Chrome/Firefox; per its listing Chrome BiDi goes through chromedriver while CDP is direct; cdp-lite is MIT; third-party-web repo is MIT with last dated data update 2024-07-01.
 
-**Not verified:** rustenium raw-CDP surface and maturity (docs.rs unreachable from the session); Firefox BiDi without geckodriver; retire.js database license; current Firefox CDP/BiDi status; MPL-2.0 implications for embedding axe-core; whether the "expected outcomes" set in 6.4 (which statuses count as `broken` vs `uncertain`) fits real third parties; whether a browser-style User-Agent from the first request and the 10% browser recheck resolve a meaningful share of `uncertain` links.
+**Verified by the browser spike:** rustenium raw CDP commands and events, throttling, CSP issue events, Chromium without chromedriver, Firefox BiDi without geckodriver (with a context workaround), all on Linux only.
+
+**Not verified:** rustenium on Windows and macOS; retire.js database license; current Firefox CDP/BiDi status; MPL-2.0 implications for embedding axe-core; whether the "expected outcomes" set in 6.4 (which statuses count as `broken` vs `uncertain`) fits real third parties; whether a browser-style User-Agent from the first request and the 10% browser recheck resolve a meaningful share of `uncertain` links.
 
 ## 13. Implementation status
 
-Implemented (workspace in `crates/`, 75 tests):
+Implemented (workspace in `crates/`, 77 tests):
 
 - `model`: `Finding`, `Severity` (info < low < warning < high < error), `LinkRecord`, versioned JSON `Report`, rule documentation (`auditor explain`).
 - `policy`: URL normalization, allow/deny matchers (`host`, `url`, `path`, `regex`), scope, list files and shorthand.
 - `html`: tokenizer-based reference extraction with line, zone, section and link text; reference resolution (`<base>`, relative, protocol-relative).
 - `net`: HTTP client (rustls + ring, bundled web PKI roots plus `--cacert`), verification pipeline of 6.4 (HEAD→GET fallback, retries, manual redirects, per-host gate, circuit breaker, request budget), TLS error classification, `http-outdated`, `insecure-link`, `scheme-mismatch`, `scope-plain-http`, sitemap and sitemapindex parsing, `robots.txt` for scope pages, deterministic 10% recheck selection and the `Rechecker` trait.
 - `cli`: `auditor links`, `auditor lists check`, `auditor explain`, `auditor.toml`, `--fail-on` exit code, per-rule severity overrides.
+- Progress lines on stderr; page bodies are not retained (references are extracted as each page arrives), which kept a 1,840-page sitemap at under 50 MB of memory instead of about 700 MB.
+- Found by running it on two real sites: `<link rel="preconnect">` hints are not references, and the Cloudflare `/cdn-cgi/l/email-protection` link is skipped (both caused hundreds of false `broken-link` findings).
 
 Not implemented yet:
 

@@ -1,0 +1,14 @@
+[package]
+name = "spike-oxide"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+browser_oxide = "=0.1.3"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[workspace]
+
+[patch.crates-io]
+browser_oxide = { path = "vendor/browser_oxide" }
