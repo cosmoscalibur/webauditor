@@ -1,0 +1,12 @@
+[package]
+name = "auditor-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auditor-model = { path = "../model" }
+serde.workspace = true
+url.workspace = true
+globset = "0.4"
+regex = "1"

@@ -1,0 +1,10 @@
+[package]
+name = "auditor-html"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auditor-model = { path = "../model" }
+html5ever = "0.40"
+url.workspace = true

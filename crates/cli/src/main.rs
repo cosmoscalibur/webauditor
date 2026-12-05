@@ -1,0 +1,268 @@
+//! `auditor`: command-line web auditor.
+
+mod config;
+
+use std::{fs, path::PathBuf, process::ExitCode, sync::Arc};
+
+use auditor_model::{Report, Severity, rules};
+use auditor_net::{
+    audit::{AuditConfig, run},
+    client::load_pem_certs,
+    recheck::NoBrowser,
+};
+use auditor_policy::{Policy, Scope, normalize};
+use clap::{Args, Parser, Subcommand};
+use config::{Loaded, build_lists, load, parse_http_url};
+
+#[derive(Parser)]
+#[command(name = "auditor", version, about = "Local-first web auditor")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Verify links and sitemap entries of a site.
+    Links(LinksArgs),
+    /// Allow/deny list tooling.
+    Lists {
+        #[command(subcommand)]
+        command: ListsCommand,
+    },
+    /// Describe a rule.
+    Explain {
+        /// Rule id, e.g. `broken-link`. Omit to list all rules.
+        rule_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ListsCommand {
+    /// Validate the allow/deny lists (syntax, entries present in both lists).
+    Check(ListsArgs),
+}
+
+#[derive(Args)]
+struct ListsArgs {
+    /// Config file (default: ./auditor.toml when present).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// Allow entry: host, URL glob, /path glob or regex:<re>. Repeatable.
+    #[arg(long)]
+    allow: Vec<String>,
+    /// Deny entry, same syntax as --allow. Repeatable.
+    #[arg(long)]
+    deny: Vec<String>,
+}
+
+#[derive(Args)]
+struct LinksArgs {
+    #[command(flatten)]
+    lists: ListsArgs,
+    /// Origin of the audited site, e.g. https://example.org. Repeatable. Required.
+    #[arg(long)]
+    scope: Vec<String>,
+    /// Sitemap URL (urlset or sitemapindex). Repeatable.
+    #[arg(long)]
+    sitemap: Vec<String>,
+    /// Page URL to analyze. Repeatable.
+    #[arg(long)]
+    url: Vec<String>,
+    /// Do not request URLs outside the scope.
+    #[arg(long)]
+    no_external: bool,
+    /// Do not honor robots.txt of the scope.
+    #[arg(long)]
+    ignore_robots: bool,
+    /// Maximum number of HTTP requests.
+    #[arg(long)]
+    budget: Option<u64>,
+    /// PEM file with an extra trusted CA certificate.
+    #[arg(long)]
+    cacert: Option<PathBuf>,
+    /// Exit with status 1 when a finding has at least this severity.
+    #[arg(long, default_value = "error")]
+    fail_on: Severity,
+    /// Write the JSON report to this file instead of stdout.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    match real_main() {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn real_main() -> Result<ExitCode, String> {
+    match Cli::parse().command {
+        Command::Links(args) => links(args),
+        Command::Lists {
+            command: ListsCommand::Check(args),
+        } => lists_check(args),
+        Command::Explain { rule_id } => explain(rule_id),
+    }
+}
+
+fn explain(rule_id: Option<String>) -> Result<ExitCode, String> {
+    match rule_id {
+        None => {
+            for r in rules::RULES {
+                println!("{:<22} {:<8} {}", r.id, r.severity, r.summary);
+            }
+        }
+        Some(id) => {
+            let r = rules::get(&id).ok_or_else(|| {
+                format!(
+                    "unknown rule `{id}`; known rules: {}",
+                    rules::RULES
+                        .iter()
+                        .map(|r| r.id)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            println!(
+                "{} (default severity: {})\n\n{}\n\n{}",
+                r.id, r.severity, r.summary, r.explanation
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn lists_check(args: ListsArgs) -> Result<ExitCode, String> {
+    let loaded = load(args.config.as_deref())?;
+    let lists = build_lists(&loaded, &args.allow, &args.deny)?;
+    println!(
+        "{} allow entries, {} deny entries",
+        lists.allow.len(),
+        lists.deny.len()
+    );
+    let overlaps = lists.overlaps();
+    for label in &overlaps {
+        println!("warning: `{label}` is in both lists; deny wins");
+    }
+    Ok(if overlaps.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn audit_config(args: &LinksArgs, loaded: &Loaded) -> Result<AuditConfig, String> {
+    let cfg = &loaded.config;
+    let origins: Vec<String> = args
+        .scope
+        .iter()
+        .chain(&cfg.scope.origins)
+        .cloned()
+        .collect();
+    if origins.is_empty() {
+        return Err("the scope is explicit: pass --scope <origin> or set [scope].origins".into());
+    }
+    let scope = Scope::new(
+        origins
+            .iter()
+            .map(|o| {
+                parse_http_url(o, "scope origin").and_then(|u| {
+                    normalize(u.as_str()).ok_or_else(|| format!("invalid scope origin `{o}`"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let lists = build_lists(loaded, &args.lists.allow, &args.lists.deny)?;
+    let mut audit = AuditConfig::new(Arc::new(Policy::new(lists, scope)));
+    for s in args.sitemap.iter().chain(&cfg.seeds.sitemaps) {
+        audit.sitemaps.push(parse_http_url(s, "sitemap")?);
+    }
+    for p in args.url.iter().chain(&cfg.seeds.pages) {
+        audit.pages.push(parse_http_url(p, "page")?);
+    }
+    if audit.sitemaps.is_empty() && audit.pages.is_empty() {
+        return Err("nothing to audit: pass --sitemap or --url, or set [seeds]".into());
+    }
+    audit.no_external = args.no_external || cfg.run.no_external;
+    audit.ignore_robots = args.ignore_robots || cfg.run.ignore_robots;
+    audit.verifier.request_budget = args.budget.or(cfg.run.budget);
+    audit.severity_overrides = cfg.severity.clone();
+    let cacert = args.cacert.clone().or_else(|| {
+        cfg.run.cacert.as_ref().map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                loaded.base.join(p)
+            }
+        })
+    });
+    if let Some(path) = cacert {
+        let pem = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        audit.client.extra_roots = load_pem_certs(&pem)?;
+    }
+    Ok(audit)
+}
+
+fn links(args: LinksArgs) -> Result<ExitCode, String> {
+    let loaded = load(args.lists.config.as_deref())?;
+    let audit = audit_config(&args, &loaded)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let report = runtime.block_on(run(audit, &NoBrowser))?;
+
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    match &args.output {
+        Some(path) => fs::write(path, json + "\n")
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+        None => println!("{json}"),
+    }
+    print_summary(&report);
+    let failing = report.max_severity().is_some_and(|s| s >= args.fail_on);
+    Ok(if failing {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn print_summary(report: &Report) {
+    let s = &report.summary;
+    eprintln!(
+        "audited {} pages, {} URLs, {} requests",
+        s.pages_analyzed, s.urls_checked, s.requests
+    );
+    let verdicts: Vec<String> = s.verdicts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    eprintln!("verdicts: {}", verdicts.join(" "));
+    let sev: Vec<String> = s
+        .findings_by_severity
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    eprintln!(
+        "findings: {}",
+        if sev.is_empty() {
+            "none".into()
+        } else {
+            sev.join(" ")
+        }
+    );
+    let r = &report.browser_recheck;
+    if r.status == "done" {
+        eprintln!(
+            "browser recheck: {} of {} uncertain URLs sampled, {} resolved ok, {} resolved broken",
+            r.sample_size, r.uncertain_external, r.resolved_ok, r.resolved_broken
+        );
+    } else if r.uncertain_external > 0 {
+        eprintln!(
+            "browser recheck skipped ({}); {} uncertain URLs remain unchecked",
+            r.reason.as_deref().unwrap_or("unavailable"),
+            r.uncertain_external
+        );
+    }
+}

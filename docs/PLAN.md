@@ -117,7 +117,7 @@ Verification runs once per unique normalized URL (host lowercased, IDNA, default
 **Pipeline**
 
 1. Lists (6.5): `deny` match → `denied`, no request. `allow` match → `skipped`, no request.
-2. `HEAD`. If the answer is 403/405/501 or the connection is reset, one `GET` follows (headers plus a body read capped at 64 KiB). This is a method fallback: many servers reject `HEAD`.
+2. `HEAD`. If the answer is 403/405/501 or the connection is reset, one `GET` follows (headers only; the body is not read). This is a method fallback: many servers reject `HEAD`.
 3. Transient failures (timeout, 429, 5xx) are retried at most twice, with exponential backoff and jitter, honoring `Retry-After`.
 4. Classify (table below).
 5. `http://` URL with verdict `broken` or `uncertain` → one `https://` request (see Protocol checks).
@@ -153,7 +153,7 @@ Purpose: find out whether `uncertain` answers come from the plain HTTP client be
 **Protocol checks**
 
 - `http-outdated`: runs only when an `http://` reference **fails** (`broken` or `uncertain`). It targets old links that still point to `http` after the site moved to `https`. The auditor requests the same host, path and query over `https://` once, with the same pipeline and classification. If that request is `ok` (directly or after redirects), the finding replaces the plain verdict for the URL: fix = change the scheme; evidence = both requests; severity warning. If `https` also fails, the original verdict stays and nothing is added. There is no content comparison: the `http` version failed, so there is nothing to compare, and a successful `https` answer is the evidence. Known limit: a parked or catch-all host could answer 2xx with unrelated content.
-- `insecure-link` (static, no request): any `http://` reference to a host that is not loopback or private. Severity: high for script/iframe/CSS on an `https` page (active mixed content), medium for images/media, low for `<a href>`. Whether `https` works is only checked when the `http` URL fails (`http-outdated`).
+- `insecure-link` (static, no request): any `http://` reference to a host that is not loopback or private. Severity: high for script/iframe/CSS on an `https` page (active mixed content), warning for images/media, low for `<a href>`. Whether `https` works is only checked when the `http` URL fails (`http-outdated`).
 - **Mixed content:** static detection in HTML (`src`, `srcset`, `<link>`, `<form action>`) and CSS `url()`; dynamic mode confirms with browser-reported blocked/upgraded requests (capability-gated).
 - **Scope level:** scope reachable over `http://` without redirect to `https://`; scheme mismatch in canonical, `og:url`, hreflang and sitemap `loc`. Loopback and private-range targets are never flagged for `http`.
 - **Certificates:** expired, hostname mismatch, untrusted or incomplete chain for any `https` reference; scope hosts also get `cert-expiring` (14 days). Link verification never skips TLS validation. When `--insecure` is on (content analysis only, section 4), the validation error is still recorded and reported once per host while the request proceeds.
@@ -168,7 +168,7 @@ Two lists with different jobs.
 
 **Where each applies**
 
-- `allow`: only the link verifier's requests (6.4, including the `https` request of `http-outdated`). Static findings about the reference itself (e.g. mixed content) are unaffected. No other module consults `allow`: JS audit, compression, performance, a11y and SEO still fetch and analyze those resources.
+- `allow`: only the link verifier's requests (6.4, including the `https` request of `http-outdated`). A sitemap URL or page on `allow` gets no request at all, so its own references are not analyzed. Static findings about the reference itself (e.g. mixed content) are unaffected. No other module consults `allow`: JS audit, compression, performance, a11y and SEO still fetch and analyze those resources.
 - `deny`: pattern matching only, **no requests**, against: sitemap `loc` URLs (including those reached through a `sitemapindex`), in-scope URLs found by the crawl, and every reference extracted from pages (`a`, `link`, `script`, `img`/`srcset`, `source`, `iframe`, `form action`, meta refresh, canonical, `og:*`, hreflang, CSS `url()`). Evidence: matched entry, `reason`, and where it was found (sitemap file and line, or page, element and line).
 - Allow/deny for JS audit (by library name or version) and for other modules is **not defined here**; see section 11.
 
@@ -290,3 +290,21 @@ The scripts that motivated this tool (not available in the new repo). Reproduce 
 Verified (web search, this session): rustenium is MIT and covers BiDi + CDP for Chrome/Firefox; per its listing Chrome BiDi goes through chromedriver while CDP is direct; cdp-lite is MIT; third-party-web repo is MIT with last dated data update 2024-07-01.
 
 **Not verified:** rustenium raw-CDP surface and maturity (docs.rs unreachable from the session); Firefox BiDi without geckodriver; retire.js database license; current Firefox CDP/BiDi status; MPL-2.0 implications for embedding axe-core; whether the "expected outcomes" set in 6.4 (which statuses count as `broken` vs `uncertain`) fits real third parties; whether a browser-style User-Agent from the first request and the 10% browser recheck resolve a meaningful share of `uncertain` links.
+
+## 13. Implementation status
+
+Implemented (workspace in `crates/`, 75 tests):
+
+- `model`: `Finding`, `Severity` (info < low < warning < high < error), `LinkRecord`, versioned JSON `Report`, rule documentation (`auditor explain`).
+- `policy`: URL normalization, allow/deny matchers (`host`, `url`, `path`, `regex`), scope, list files and shorthand.
+- `html`: tokenizer-based reference extraction with line, zone, section and link text; reference resolution (`<base>`, relative, protocol-relative).
+- `net`: HTTP client (rustls + ring, bundled web PKI roots plus `--cacert`), verification pipeline of 6.4 (HEAD→GET fallback, retries, manual redirects, per-host gate, circuit breaker, request budget), TLS error classification, `http-outdated`, `insecure-link`, `scheme-mismatch`, `scope-plain-http`, sitemap and sitemapindex parsing, `robots.txt` for scope pages, deterministic 10% recheck selection and the `Rechecker` trait.
+- `cli`: `auditor links`, `auditor lists check`, `auditor explain`, `auditor.toml`, `--fail-on` exit code, per-rule severity overrides.
+
+Not implemented yet:
+
+- Browser recheck backend: the pipeline step, selection and report fields exist; the default backend is `NoBrowser`, so the report says it was skipped. Needs phase 0b/6.
+- `--insecure` for content analysis, auth (headers, cookies), `--resolve`, proxy options other than the environment variables.
+- Gzip sitemaps, `#fragment` anchors, `mailto`/`tel` syntax checks, JSON-LD URLs, charset detection (bodies are decoded as UTF-8).
+- All modules of section 6 other than link verification, protocol checks and lists.
+- `scope-plain-http` has unit coverage of its building blocks only: its request targets public hostnames, which the fixtures cannot reach.
