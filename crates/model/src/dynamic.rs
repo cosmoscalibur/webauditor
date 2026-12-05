@@ -105,7 +105,9 @@ pub struct InventoryEntry {
     /// `first` or `third`, relative to the registrable domain of the pages.
     pub party: String,
     pub kinds: Vec<String>,
-    /// `done` (loaded) or `pending` (a violation was reported for it).
+    /// `done` (loaded, or allowed by the policy), `pending` (blocked, or a
+    /// violation was reported) or `unknown-needs-dynamic` (the static analysis
+    /// cannot tell; only the static inventory produces this state).
     pub state: String,
     /// For `pending`: `enforce` or `report-only`.
     pub mode: Option<String>,
@@ -113,6 +115,20 @@ pub struct InventoryEntry {
     pub transfer_bytes: u64,
     pub pages: Vec<String>,
     pub example_urls: Vec<String>,
+    /// Static inventory: directives that refuse the entry (`pending`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directives: Vec<String>,
+    /// Static inventory: where the entry was found in the HTML.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<InventoryEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InventoryEvidence {
+    pub page: String,
+    pub url: String,
+    pub element: String,
+    pub line: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

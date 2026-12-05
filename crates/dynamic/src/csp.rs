@@ -280,6 +280,7 @@ impl Inventory {
                     transfer_bytes: a.bytes,
                     pages: a.pages.into_iter().take(MAX_PAGES_PER_ENTRY).collect(),
                     example_urls: a.examples,
+                    ..Default::default()
                 }
             })
             .collect()

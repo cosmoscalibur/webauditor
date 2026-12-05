@@ -28,6 +28,8 @@ enum Command {
     Links(LinksArgs),
     /// Audit pages in a browser: lab performance, CSP and accessibility.
     Dynamic(DynamicArgs),
+    /// Audit the served HTML without a browser: static accessibility rules and the static CSP inventory.
+    Static(StaticArgs),
     /// Allow/deny list tooling.
     Lists {
         #[command(subcommand)]
@@ -91,6 +93,46 @@ struct LinksArgs {
     /// Extra browser command-line flag. Repeatable.
     #[arg(long)]
     browser_flag: Vec<String>,
+    /// Exit with status 1 when a finding has at least this severity.
+    #[arg(long, default_value = "error")]
+    fail_on: Severity,
+    /// Write the JSON report to this file instead of stdout.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum StaticModule {
+    A11y,
+    Inventory,
+}
+
+#[derive(Args)]
+struct StaticArgs {
+    /// Config file (default: ./auditor.toml when present).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// Origin of the audited site, e.g. https://example.org. Repeatable. Required.
+    #[arg(long)]
+    scope: Vec<String>,
+    /// Sitemap URL (urlset or sitemapindex). Repeatable.
+    #[arg(long)]
+    sitemap: Vec<String>,
+    /// Page URL to analyze. Repeatable.
+    #[arg(long)]
+    url: Vec<String>,
+    /// Do not honor robots.txt of the scope.
+    #[arg(long)]
+    ignore_robots: bool,
+    /// Modules to run.
+    #[arg(long, value_delimiter = ',', default_values = ["a11y", "inventory"])]
+    only: Vec<StaticModule>,
+    /// Candidate CSP evaluated as report-only against every page.
+    #[arg(long)]
+    csp_file: Option<PathBuf>,
+    /// PEM file with an extra trusted CA certificate.
+    #[arg(long)]
+    cacert: Option<PathBuf>,
     /// Exit with status 1 when a finding has at least this severity.
     #[arg(long, default_value = "error")]
     fail_on: Severity,
@@ -169,6 +211,7 @@ fn real_main() -> Result<ExitCode, String> {
     match Cli::parse().command {
         Command::Links(args) => links(args),
         Command::Dynamic(args) => dynamic(args),
+        Command::Static(args) => static_audit(args),
         Command::Lists {
             command: ListsCommand::Check(args),
         } => lists_check(args),
@@ -406,15 +449,7 @@ fn dynamic(args: DynamicArgs) -> Result<ExitCode, String> {
     };
     audit.runs = args.runs.max(1);
     if let Some(path) = &args.csp_file {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let policy = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect::<Vec<_>>()
-            .join(" ");
-        audit.candidate_csp = Some(policy);
+        audit.candidate_csp = Some(read_policy(path)?);
     }
     audit.severity_overrides = cfg.severity.clone();
     let cacert = args.cacert.clone().or_else(|| {
@@ -470,6 +505,85 @@ fn dynamic(args: DynamicArgs) -> Result<ExitCode, String> {
         .map(|f| f.severity)
         .max()
         .is_some_and(|m| m >= args.fail_on);
+    Ok(if failing {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn read_policy(path: &std::path::Path) -> Result<String, String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
+    let loaded = load(args.config.as_deref())?;
+    let links = LinksArgs {
+        lists: ListsArgs {
+            config: args.config.clone(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+        },
+        scope: args.scope.clone(),
+        sitemap: args.sitemap.clone(),
+        url: args.url.clone(),
+        no_external: true,
+        ignore_robots: args.ignore_robots,
+        budget: None,
+        cacert: args.cacert.clone(),
+        browser_path: None,
+        browser_flag: Vec::new(),
+        fail_on: args.fail_on,
+        output: None,
+    };
+    let mut audit = audit_config(&links, &loaded)?;
+    // Only the pages are fetched; links are not verified.
+    audit.verify_links = false;
+    if args.only.contains(&StaticModule::A11y) {
+        audit.analyzers.push(Arc::new(auditor_static::A11yAnalyzer));
+    }
+    if args.only.contains(&StaticModule::Inventory) {
+        let candidate = args.csp_file.as_deref().map(read_policy).transpose()?;
+        audit
+            .analyzers
+            .push(Arc::new(auditor_static::InventoryAnalyzer::new(
+                candidate.as_deref(),
+            )));
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let report = runtime.block_on(run(audit, &auditor_net::recheck::NoBrowser))?;
+    let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    match &args.output {
+        Some(path) => fs::write(path, json + "\n")
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+        None => println!("{json}"),
+    }
+    eprintln!("audited {} pages statically", report.summary.pages_analyzed);
+    let sev: Vec<String> = report
+        .summary
+        .findings_by_severity
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    eprintln!(
+        "findings: {}",
+        if sev.is_empty() {
+            "none".into()
+        } else {
+            sev.join(" ")
+        }
+    );
+    let failing = report.max_severity().is_some_and(|s| s >= args.fail_on);
     Ok(if failing {
         ExitCode::from(1)
     } else {

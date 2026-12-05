@@ -1,5 +1,6 @@
 //! Network layer: HTTP client, link verification, sitemap and link audit.
 
+pub mod analyze;
 pub mod audit;
 pub mod classify;
 pub mod client;

@@ -14,6 +14,7 @@ auditor-policy = { path = "../policy" }
 auditor-net = { path = "../net" }
 auditor-browser = { path = "../browser" }
 auditor-dynamic = { path = "../dynamic" }
+auditor-static = { path = "../static" }
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true

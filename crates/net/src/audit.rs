@@ -21,6 +21,7 @@ use texting_robots::Robot;
 use url::{Host, Url};
 
 use crate::{
+    analyze::{PageAnalyzer, PageInfo},
     client::{ClientOptions, HttpClient},
     recheck::{RecheckOutcome, Rechecker, select_sample},
     sitemap::{self, Sitemap},
@@ -63,6 +64,11 @@ pub struct AuditConfig {
     pub concurrency: usize,
     pub max_page_bytes: usize,
     pub progress: Option<Progress>,
+    /// Modules that analyze every fetched page.
+    pub analyzers: Vec<Arc<dyn PageAnalyzer>>,
+    /// Verify the URLs referenced by the pages. When false only pages are
+    /// fetched (for analyzers on their own).
+    pub verify_links: bool,
 }
 
 impl AuditConfig {
@@ -79,6 +85,8 @@ impl AuditConfig {
             concurrency: 16,
             max_page_bytes: 5 * 1024 * 1024,
             progress: None,
+            analyzers: Vec::new(),
+            verify_links: true,
         }
     }
 }
@@ -377,25 +385,46 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
     let page_total = to_fetch.len();
     let page_done = AtomicUsize::new(0);
     // References are extracted as each page arrives so that bodies are not kept.
-    let mut fetched: Vec<(Url, LinkRecord, Url, Option<auditor_html::Extraction>)> =
-        stream::iter(to_fetch)
-            .map(|u| {
-                let v = &verifier;
-                let (progress, done) = (&cfg.progress, &page_done);
-                async move {
-                    let page = v.fetch_page(&u, max_body).await;
-                    let extraction = page.body.as_deref().map(extract);
-                    tick(progress, "pages", done, page_total);
-                    (u, page.record, page.final_url, extraction)
+    type Fetched = (
+        Url,
+        LinkRecord,
+        Url,
+        Option<auditor_html::Extraction>,
+        Vec<Finding>,
+    );
+    let mut fetched: Vec<Fetched> = stream::iter(to_fetch)
+        .map(|u| {
+            let v = &verifier;
+            let (progress, done, analyzers) = (&cfg.progress, &page_done, &cfg.analyzers);
+            async move {
+                let page = v.fetch_page(&u, max_body).await;
+                let extraction = page.body.as_deref().map(extract);
+                let mut findings = Vec::new();
+                if let (Some(body), Some(extraction)) = (page.body.as_deref(), &extraction) {
+                    let info = PageInfo {
+                        url: &u,
+                        final_url: &page.final_url,
+                        status: page.record.status,
+                        headers: &page.headers,
+                        body,
+                        extraction,
+                    };
+                    for analyzer in analyzers {
+                        findings.extend(analyzer.analyze(&info));
+                    }
                 }
-            })
-            .buffer_unordered(conc)
-            .collect()
-            .await;
+                tick(progress, "pages", done, page_total);
+                (u, page.record, page.final_url, extraction, findings)
+            }
+        })
+        .buffer_unordered(conc)
+        .collect()
+        .await;
     // Completion order is not deterministic; processing order must be.
     fetched.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     let mut pages_analyzed = 0;
-    for (url, record, page_url, extraction) in fetched {
+    for (url, record, page_url, extraction, page_findings) in fetched {
+        col.findings.extend(page_findings);
         records.insert(url.to_string(), record);
         let Some(extraction) = extraction else {
             continue;
@@ -474,6 +503,9 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
                 }
             }
         }
+    }
+    if !cfg.verify_links {
+        todo.clear();
     }
     say(
         &cfg.progress,
@@ -556,7 +588,7 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
     // Scope reachable over plain http without redirect to https.
     let mut plain_http: Vec<(Url, LinkRecord)> = Vec::new();
     for origin in scope.origins() {
-        if is_local_host(origin) || origin.port().is_some() {
+        if !cfg.verify_links || is_local_host(origin) || origin.port().is_some() {
             continue;
         }
         let mut probe = origin.clone();
@@ -625,6 +657,14 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
 
     // Findings.
     let mut findings = std::mem::take(&mut col.findings);
+    let mut modules = std::collections::BTreeMap::new();
+    for analyzer in &cfg.analyzers {
+        let (more, data) = analyzer.finish();
+        findings.extend(more);
+        if let Some(data) = data {
+            modules.insert(analyzer.name().to_string(), data);
+        }
+    }
     for (raw, occs) in &col.invalid {
         findings.push(finding(
             "invalid-url",
@@ -801,6 +841,7 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
         browser_recheck: recheck,
         findings,
         links: records.into_values().collect(),
+        modules,
     })
 }
 

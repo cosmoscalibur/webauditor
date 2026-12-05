@@ -1,5 +1,7 @@
 //! Extraction of URL references from HTML, with line, zone, section and link text.
 
+pub mod dom;
+
 use std::{cell::RefCell, collections::BTreeSet};
 
 use auditor_model::Zone;

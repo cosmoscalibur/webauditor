@@ -31,6 +31,16 @@ pub enum ResourceKind {
     Frame,
     Manifest,
     Prefetch,
+    Object,
+    Worker,
+    /// `<form action>`: governed by `form-action`, which has no fallback.
+    FormAction,
+    /// `<base href>`: governed by `base-uri`, which has no fallback.
+    BaseUri,
+    /// `style="..."` attributes.
+    StyleAttr,
+    /// Event handler attributes such as `onclick`.
+    ScriptAttr,
     Other,
 }
 
@@ -64,6 +74,12 @@ impl ResourceKind {
             ResourceKind::Frame => "frame",
             ResourceKind::Manifest => "manifest",
             ResourceKind::Prefetch => "prefetch",
+            ResourceKind::Object => "object",
+            ResourceKind::Worker => "worker",
+            ResourceKind::FormAction => "form-action",
+            ResourceKind::BaseUri => "base-uri",
+            ResourceKind::StyleAttr => "style-attribute",
+            ResourceKind::ScriptAttr => "event-handler",
             ResourceKind::Other => "other",
         }
     }
@@ -80,6 +96,12 @@ impl ResourceKind {
             ResourceKind::Frame => &["frame-src", "child-src", "default-src"],
             ResourceKind::Manifest => &["manifest-src", "default-src"],
             ResourceKind::Prefetch => &["prefetch-src", "default-src"],
+            ResourceKind::Object => &["object-src", "default-src"],
+            ResourceKind::Worker => &["worker-src", "child-src", "script-src", "default-src"],
+            ResourceKind::FormAction => &["form-action"],
+            ResourceKind::BaseUri => &["base-uri"],
+            ResourceKind::StyleAttr => &["style-src-attr", "style-src", "default-src"],
+            ResourceKind::ScriptAttr => &["script-src-attr", "script-src", "default-src"],
             ResourceKind::Other => &[],
         }
     }
@@ -87,6 +109,10 @@ impl ResourceKind {
 
 /// Parses one serialized policy. Directive names are lowercased; a repeated
 /// directive is ignored after its first occurrence, as the specification says.
+pub mod eval;
+
+pub use eval::{Check, ElementAttrs, PolicySet};
+
 pub fn parse(policy: &str) -> Policy {
     let mut directives: Vec<Directive> = Vec::new();
     for part in policy.split(';') {

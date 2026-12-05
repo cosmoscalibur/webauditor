@@ -1,0 +1,14 @@
+[package]
+name = "auditor-static"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auditor-model = { path = "../model" }
+auditor-net = { path = "../net" }
+auditor-html = { path = "../html" }
+auditor-csp = { path = "../csp" }
+url.workspace = true
+serde_json.workspace = true
+psl = "2"

@@ -43,6 +43,11 @@ fn serve_with(other: &str) -> String {
                         "text/html",
                         "<a href=\"/ok\">ok</a><a href=\"/missing\">missing</a>".to_string(),
                     ),
+                    "/static-page" => (
+                        200,
+                        "text/html",
+                        "<!doctype html><html><head><title>t</title><script src=\"https://cdn.example/a.js\"></script></head>\n<body><main><img src=\"/a.png\"><a href=\"/ok\">Leer más</a></main></body></html>".to_string(),
+                    ),
                     "/clean" => (200, "text/html", "<a href=\"/ok\">ok</a>".to_string()),
                     "/blocked" => (403, "text/plain", String::new()),
                     // Answers only to what a browser sends for a navigation.
@@ -73,8 +78,13 @@ fn serve_with(other: &str) -> String {
                     "/ok" | "/draft/x" => (200, "text/html", "ok".to_string()),
                     _ => (404, "text/plain", String::new()),
                 };
+                let extra = if path.starts_with("/static-page") {
+                    "Content-Security-Policy: script-src 'self'\r\n"
+                } else {
+                    ""
+                };
                 let head = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -413,4 +423,79 @@ fn explain_documents_every_axe_rule_with_one_entry() {
     let out = auditor(&["explain", "a11y-image-alt"], None);
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("axe-core"));
+}
+
+#[test]
+fn static_reports_a11y_and_the_csp_inventory_without_checking_links() {
+    let base = serve();
+    let page = format!("{base}/static-page");
+    let out = auditor(&["static", "--scope", &base, "--url", &page], None);
+    let report = json(&out);
+    let ids = rules(&report);
+    for id in [
+        "a11y-static-lang",
+        "a11y-static-img-alt",
+        "a11y-static-link-generic",
+        "csp-static-blocked",
+    ] {
+        assert!(ids.iter().any(|r| r == id), "missing {id}: {ids:?}");
+    }
+    // Links are not verified in this mode.
+    assert!(!ids.iter().any(|r| r == "broken-link"));
+    let entries = report["modules"]["inventory"]["entries"]
+        .as_array()
+        .unwrap();
+    let cdn = entries.iter().find(|e| e["host"] == "cdn.example").unwrap();
+    assert_eq!(cdn["state"], "pending");
+    assert_eq!(cdn["mode"], "enforce");
+    assert_eq!(cdn["evidence"][0]["line"], 1);
+    // High-severity findings exist, the default threshold is error: img-alt is an error.
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn static_modules_can_be_selected_and_a_candidate_policy_is_report_only() {
+    let base = serve();
+    let page = format!("{base}/ok");
+    let dir = std::env::temp_dir().join(format!("auditor-static-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let csp = dir.join("csp.txt");
+    fs::write(&csp, "# candidate\nimg-src 'none'\n").unwrap();
+    let page2 = format!("{base}/static-page");
+    let out = auditor(
+        &[
+            "static",
+            "--scope",
+            &base,
+            "--url",
+            &page,
+            "--url",
+            &page2,
+            "--only",
+            "inventory",
+            "--csp-file",
+            csp.to_str().unwrap(),
+            "--fail-on",
+            "high",
+        ],
+        None,
+    );
+    let report = json(&out);
+    let ids = rules(&report);
+    assert!(!ids.iter().any(|r| r.starts_with("a11y-")));
+    let entries = report["modules"]["inventory"]["entries"]
+        .as_array()
+        .unwrap();
+    let own = entries.iter().find(|e| e["host"] == "127.0.0.1").unwrap();
+    assert_eq!(own["state"], "pending");
+    assert_eq!(own["mode"], "report-only");
+    // Candidate-only findings are low: below the high threshold.
+    let low = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "csp-static-blocked")
+        .all(|f| f["severity"] == "low" || f["evidence"]["disposition"] == "enforce");
+    assert!(low);
+    let _ = fs::remove_dir_all(&dir);
 }

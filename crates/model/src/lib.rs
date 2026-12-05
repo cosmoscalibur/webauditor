@@ -185,6 +185,9 @@ pub struct Report {
     pub browser_recheck: BrowserRecheck,
     pub findings: Vec<Finding>,
     pub links: Vec<LinkRecord>,
+    /// Data of the page analyzers (e.g. the static resource inventory), by module name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub modules: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Report {

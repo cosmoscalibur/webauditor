@@ -48,6 +48,10 @@ A sample (10%, at least one) of the `uncertain` third-party links is rechecked w
 auditor dynamic --sitemap https://example.org/sitemap.xml            # perf, csp, a11y
 auditor dynamic --url https://example.org/ --only a11y,csp --sample 1
 auditor dynamic --sitemap ... --profile desktop --runs 5 --csp-file candidate-policy.txt -o dynamic.json
+
+# No browser: static a11y rules and the CSP resource inventory of the served HTML
+auditor static --scope https://example.org --sitemap https://example.org/sitemap.xml
+auditor static --scope https://example.org --url https://example.org/ --only inventory --csp-file candidate-policy.txt
 ```
 
 Needs Chromium, Chrome or Edge (never downloaded). Pages are chosen by template: the seeds plus three pages per path segment and template (`--sample auto`), a number of pages, or `all`. Per page:

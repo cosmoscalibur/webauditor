@@ -160,6 +160,8 @@ pub struct Response {
     pub location: Option<String>,
     pub retry_after: Option<Duration>,
     pub content_type: Option<String>,
+    /// Every response header, names lowercased, one entry per occurrence.
+    pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
 }
 
@@ -243,6 +245,16 @@ impl HttpClient {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
         let status = resp.status().as_u16();
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.as_str().to_ascii_lowercase(),
+                    v.to_str().ok()?.to_string(),
+                ))
+            })
+            .collect();
         let mut body = None;
         if let Some(cap) = body_cap {
             let mut buf = Vec::new();
@@ -266,6 +278,7 @@ impl HttpClient {
             location,
             retry_after,
             content_type,
+            headers,
             body,
         })
     }

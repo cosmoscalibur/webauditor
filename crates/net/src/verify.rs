@@ -73,12 +73,15 @@ struct Walk {
     outcome: Outcome,
     status: Option<u16>,
     content_type: Option<String>,
+    headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
 }
 
 pub struct PageFetch {
     pub record: LinkRecord,
     pub final_url: Url,
+    /// Response headers of the final response, names lowercased.
+    pub headers: Vec<(String, String)>,
     /// Decoded body, only for 2xx HTML responses.
     pub body: Option<String>,
 }
@@ -244,6 +247,7 @@ impl Verifier {
             outcome: Outcome::Broken("redirect-chain-too-long".into()),
             status: None,
             content_type: None,
+            headers: Vec::new(),
             body: None,
         };
         let mut seen = HashSet::new();
@@ -266,6 +270,7 @@ impl Verifier {
                 walk.outcome = classify_status(resp.status);
                 walk.status = Some(resp.status);
                 walk.content_type = resp.content_type;
+                walk.headers = resp.headers;
                 walk.body = resp.body;
                 return walk;
             }
@@ -353,6 +358,7 @@ impl Verifier {
         let walk = self.walk(url, Mode::Get(max_body)).await;
         let final_url = walk.final_url.clone();
         let ok = walk.outcome == Outcome::Ok;
+        let headers = walk.headers.clone();
         let (record, body, content_type) = self.record(url, walk);
         let body = if ok && is_html(content_type.as_deref()) {
             body.map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -362,6 +368,7 @@ impl Verifier {
         PageFetch {
             record,
             final_url,
+            headers,
             body,
         }
     }
