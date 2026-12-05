@@ -9,6 +9,12 @@ use std::{
 
 /// Minimal HTTP/1.1 server: enough for the CLI to audit a tiny site.
 fn serve() -> String {
+    serve_with("")
+}
+
+/// `other` is the base URL used by the `/links-out` page.
+fn serve_with(other: &str) -> String {
+    let other = other.to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let site = base.clone();
@@ -16,6 +22,7 @@ fn serve() -> String {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let site = site.clone();
+            let other = other.clone();
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
@@ -23,7 +30,7 @@ fn serve() -> String {
                 let mut parts = request.lines().next().unwrap_or("").split_whitespace();
                 let method = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("");
-                let (status, ctype, body) = match path {
+                let (status, ctype, body) = match path.split('?').next().unwrap_or("") {
                     "/sitemap.xml" => (
                         200,
                         "application/xml",
@@ -37,6 +44,32 @@ fn serve() -> String {
                         "<a href=\"/ok\">ok</a><a href=\"/missing\">missing</a>".to_string(),
                     ),
                     "/clean" => (200, "text/html", "<a href=\"/ok\">ok</a>".to_string()),
+                    "/blocked" => (403, "text/plain", String::new()),
+                    // Answers only to what a browser sends for a navigation.
+                    "/browser-only" => {
+                        if request
+                            .to_ascii_lowercase()
+                            .contains("sec-fetch-dest: document")
+                        {
+                            (200, "text/html", "ok".to_string())
+                        } else {
+                            (403, "text/plain", String::new())
+                        }
+                    }
+                    "/links-browser" => (
+                        200,
+                        "text/html",
+                        format!(
+                            "<a href=\"{other}/browser-only?a=1\">a</a><a href=\"{other}/browser-only?a=2\">b</a>"
+                        ),
+                    ),
+                    "/links-out" => (
+                        200,
+                        "text/html",
+                        format!(
+                            "<a href=\"{other}/blocked\">b</a><a href=\"{other}/browser-only\">c</a>"
+                        ),
+                    ),
                     "/ok" | "/draft/x" => (200, "text/html", "ok".to_string()),
                     _ => (404, "text/plain", String::new()),
                 };
@@ -263,4 +296,73 @@ fn explain_describes_rules() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("allow list"));
     assert_eq!(auditor(&["explain"], None).status.code(), Some(0));
     assert_eq!(auditor(&["explain", "nope"], None).status.code(), Some(2));
+}
+
+#[test]
+fn browser_recheck_is_skipped_with_a_reason_when_the_browser_path_is_wrong() {
+    let external = serve();
+    let base = serve_with(&external.replace("127.0.0.1", "localhost"));
+    let out = auditor(
+        &[
+            "links",
+            "--scope",
+            &base,
+            "--url",
+            &format!("{base}/links-out"),
+            "--ignore-robots",
+            "--browser-path",
+            "/nonexistent/chrome",
+        ],
+        None,
+    );
+    let report = json(&out);
+    let recheck = &report["browser_recheck"];
+    assert_eq!(recheck["status"], "skipped");
+    assert!(
+        recheck["reason"].as_str().unwrap().contains("not a file"),
+        "{recheck}"
+    );
+    assert_eq!(recheck["uncertain_external"], 2);
+    assert!(rules(&report).contains(&"uncertain-link".to_string()));
+}
+
+#[test]
+fn browser_recheck_resolves_links_only_a_browser_can_fetch() {
+    if auditor_browser::detect::find(None).is_err() {
+        eprintln!("skipped: no browser installed");
+        return;
+    }
+    let external = serve();
+    let base = serve_with(&external.replace("127.0.0.1", "localhost"));
+    let out = auditor(
+        &[
+            "links",
+            "--scope",
+            &base,
+            "--url",
+            &format!("{base}/links-browser"),
+            "--ignore-robots",
+        ],
+        None,
+    );
+    let report = json(&out);
+    let recheck = &report["browser_recheck"];
+    // Both links answer 403 to the plain client; ceil(10%) of 2 = 1 is rechecked.
+    assert_eq!(recheck["status"], "done", "{recheck}");
+    assert_eq!(recheck["uncertain_external"], 2);
+    assert_eq!(recheck["sample_size"], 1);
+    assert_eq!(recheck["resolved_ok"], 1);
+    let confirmed = report["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["reason"] == "confirmed-by-browser" && l["verdict"] == "ok")
+        .count();
+    assert_eq!(confirmed, 1);
+    // One finding is left: the link that was not in the sample.
+    let uncertain = rules(&report)
+        .iter()
+        .filter(|r| *r == "uncertain-link")
+        .count();
+    assert_eq!(uncertain, 1);
 }

@@ -19,6 +19,11 @@ pub enum RecheckOutcome {
 pub trait Rechecker: Send + Sync {
     fn available(&self) -> bool;
     fn unavailable_reason(&self) -> String;
+    /// Something worth telling the user after the rechecks (e.g. the browser
+    /// failed to start). Replaces the report's `reason`.
+    fn status_note(&self) -> Option<String> {
+        None
+    }
     fn recheck<'a>(
         &'a self,
         url: &'a Url,
@@ -35,6 +40,26 @@ impl Rechecker for NoBrowser {
 
     fn unavailable_reason(&self) -> String {
         "no browser backend in this build".into()
+    }
+
+    fn recheck<'a>(
+        &'a self,
+        _url: &'a Url,
+    ) -> Pin<Box<dyn Future<Output = RecheckOutcome> + Send + 'a>> {
+        Box::pin(async { RecheckOutcome::Uncertain })
+    }
+}
+
+/// No browser could be configured; carries the reason shown in the report.
+pub struct Unavailable(pub String);
+
+impl Rechecker for Unavailable {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn unavailable_reason(&self) -> String {
+        self.0.clone()
     }
 
     fn recheck<'a>(

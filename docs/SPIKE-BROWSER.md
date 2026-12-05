@@ -4,7 +4,7 @@ Phase 0b of the plan, extended with the link-verification use case. Code in `spi
 
 ## Verdict
 
-**Single backend: `rustenium` driving Chromium over CDP**, for the link recheck and for the modules that need a browser. Firefox over WebDriver BiDi (also `rustenium`) stays the optional second backend of phase 7. **`browser_oxide` is not recommended** as a backend, neither as the link recheck nor as a hybrid, for the reasons in "browser_oxide" below. The decision between the two is the owner's: the recommendation contradicts the stated preference, so the evidence follows.
+**Single backend: `rustenium` driving Chromium over CDP**, for the link recheck and for the modules that need a browser. Firefox over WebDriver BiDi (also `rustenium`) stays the optional second backend of phase 7. **`browser_oxide` is not recommended** as a backend, neither as the link recheck nor as a hybrid, for the reasons in "browser_oxide" below. The owner confirmed rustenium on 2026-10-26; it is implemented in `crates/browser`. The evidence behind the choice follows.
 
 ## Acceptance list of the plan (rustenium 1.1.15, MIT)
 

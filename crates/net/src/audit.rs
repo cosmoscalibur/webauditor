@@ -619,6 +619,10 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
         }
     }
 
+    if let Some(note) = rechecker.status_note() {
+        recheck.reason = Some(note);
+    }
+
     // Findings.
     let mut findings = std::mem::take(&mut col.findings);
     for (raw, occs) in &col.invalid {

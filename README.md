@@ -38,6 +38,8 @@ reason = "drafts must not be published"
 redirect = "info"
 ```
 
+A sample (10%, at least one) of the `uncertain` third-party links is rechecked with a real Chromium, Chrome or Edge when one is installed (`--browser-path`, `AUDITOR_BROWSER`, or found on `PATH`); the browser is never downloaded. Only the main document is loaded. The report states how many links were sampled and how many the browser resolved.
+
 `auditor explain` lists every rule; `auditor lists check` validates the lists.
 
 ## Development

@@ -63,6 +63,11 @@ pub struct RunCfg {
     pub ignore_robots: bool,
     pub budget: Option<u64>,
     pub cacert: Option<PathBuf>,
+    /// Chromium, Chrome or Edge for the recheck of `uncertain` links.
+    pub browser_path: Option<PathBuf>,
+    /// Extra browser command-line flags (e.g. for TLS-inspecting environments).
+    #[serde(default)]
+    pub browser_flags: Vec<String>,
 }
 
 pub struct Loaded {

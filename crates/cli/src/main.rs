@@ -4,11 +4,12 @@ mod config;
 
 use std::{fs, path::PathBuf, process::ExitCode, sync::Arc};
 
+use auditor_browser::{ChromiumOptions, ChromiumRechecker, detect};
 use auditor_model::{Report, Severity, rules};
 use auditor_net::{
     audit::{AuditConfig, run},
     client::load_pem_certs,
-    recheck::NoBrowser,
+    recheck::{Rechecker, Unavailable},
 };
 use auditor_policy::{Policy, Scope, normalize};
 use clap::{Args, Parser, Subcommand};
@@ -81,6 +82,13 @@ struct LinksArgs {
     /// PEM file with an extra trusted CA certificate.
     #[arg(long)]
     cacert: Option<PathBuf>,
+    /// Chromium, Chrome or Edge used to recheck `uncertain` links
+    /// (default: AUDITOR_BROWSER, then PATH, then standard install locations).
+    #[arg(long)]
+    browser_path: Option<PathBuf>,
+    /// Extra browser command-line flag. Repeatable.
+    #[arg(long)]
+    browser_flag: Vec<String>,
     /// Exit with status 1 when a finding has at least this severity.
     #[arg(long, default_value = "error")]
     fail_on: Severity,
@@ -208,14 +216,43 @@ fn audit_config(args: &LinksArgs, loaded: &Loaded) -> Result<AuditConfig, String
     Ok(audit)
 }
 
+fn make_rechecker(args: &LinksArgs, loaded: &Loaded) -> Box<dyn Rechecker> {
+    let explicit = args.browser_path.clone().or_else(|| {
+        loaded.config.run.browser_path.as_ref().map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                loaded.base.join(p)
+            }
+        })
+    });
+    match detect::find(explicit.as_deref()) {
+        Ok(binary) => {
+            let mut opts = ChromiumOptions::new(binary);
+            opts.extra_flags = loaded
+                .config
+                .run
+                .browser_flags
+                .iter()
+                .chain(&args.browser_flag)
+                .cloned()
+                .collect();
+            Box::new(ChromiumRechecker::new(opts))
+        }
+        Err(reason) => Box::new(Unavailable(reason)),
+    }
+}
+
 fn links(args: LinksArgs) -> Result<ExitCode, String> {
     let loaded = load(args.lists.config.as_deref())?;
     let audit = audit_config(&args, &loaded)?;
+    let rechecker = make_rechecker(&args, &loaded);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let report = runtime.block_on(run(audit, &NoBrowser))?;
+    let report = runtime.block_on(run(audit, rechecker.as_ref()))?;
+    drop(rechecker); // stops the browser, if one was started
 
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     match &args.output {

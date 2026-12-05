@@ -12,9 +12,13 @@ path = "src/main.rs"
 auditor-model = { path = "../model" }
 auditor-policy = { path = "../policy" }
 auditor-net = { path = "../net" }
+auditor-browser = { path = "../browser" }
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 clap = { version = "4.6.7", features = ["derive"] }
 toml = "1.1.8"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+auditor-browser = { path = "../browser" }

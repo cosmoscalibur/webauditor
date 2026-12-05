@@ -146,7 +146,9 @@ A healthy link answers 2xx or a redirect; a dead link answers "not found" or fai
 Purpose: find out whether `uncertain` answers come from the plain HTTP client being rejected rather than from the link being bad, and report a measured rate instead of a guess.
 
 - Sample: `ceil(10%)` of the `uncertain` external URLs (so at least one when any exist), chosen deterministically by ordering on a hash of the normalized URL with a fixed salt. Repeated runs pick the same URLs.
-- Browser: Chromium via CDP, the primary backend (section 6.1). Firefox only when it is the only browser found and phase 7 is done. The headless default User-Agent is replaced by the same browser-style string used everywhere.
+- Browser: Chromium via CDP, the primary backend (section 6.1). Firefox only when it is the only browser found and phase 7 is done. The headless default User-Agent is replaced by the same browser-style string used everywhere, also for requests made outside the page (favicon).
+- Only the main document is loaded: scripts are disabled, every other resource type is refused, and loading stops when the main response arrives. The classification is the static table plus Chromium's `net::ERR_*` names; a final document on another registrable domain stays `uncertain` (challenge and interstitial pages live on third-party hosts).
+- The browser is located with `--browser-path`, `[run] browser_path`, `AUDITOR_BROWSER`, `PATH`, then standard install locations; it is never downloaded. If none is found, or it fails to start, the report says why and the links stay `uncertain`. `--browser-flag` / `[run] browser_flags` add Chromium flags (for example in TLS-inspecting environments).
 - Each sampled URL is loaded once; the final status of the main document is classified with the same table. If the outcome is expected, the verdict becomes `ok` or `broken` with evidence `confirmed-by-browser`; otherwise it stays `uncertain`. Results are not propagated to other URLs of the same host.
 - The report states: "browser recheck: N of M uncertain URLs sampled, K resolved ok, J resolved broken". That ratio tells the user how many of the remaining `uncertain` entries are probably false positives and worth allow-listing.
 - Runs in any execution mode because it is part of link verification, and counts against `--budget`. No browser found → skipped, and the report says so.
@@ -296,12 +298,13 @@ Verified (web search, this session): rustenium is MIT and covers BiDi + CDP for 
 
 ## 13. Implementation status
 
-Implemented (workspace in `crates/`, 78 tests):
+Implemented (workspace in `crates/`, 90 tests):
 
 - `model`: `Finding`, `Severity` (info < low < warning < high < error), `LinkRecord`, versioned JSON `Report`, rule documentation (`auditor explain`).
 - `policy`: URL normalization, allow/deny matchers (`host`, `url`, `path`, `regex`), scope, list files and shorthand.
 - `html`: tokenizer-based reference extraction with line, zone, section and link text; reference resolution (`<base>`, relative, protocol-relative).
 - `net`: HTTP client (rustls + ring, bundled web PKI roots plus `--cacert`), verification pipeline of 6.4 (HEAD→GET fallback, retries, manual redirects, per-host gate, circuit breaker, request budget), TLS error classification, `http-outdated`, `insecure-link`, `scheme-mismatch`, `scope-plain-http`, sitemap and sitemapindex parsing, `robots.txt` for scope pages, deterministic 10% recheck selection and the `Rechecker` trait.
+- `browser`: Chromium over CDP through rustenium as the recheck backend (`ChromiumRechecker`): binary detection, dedicated thread with panic containment, main-document-only loading, classification of `ERR_*` names and the cross-domain rule. Workaround for a rustenium 1.1.15 bug: the resource-type filter of `on_request_with_options` is ignored on the first registration, so documents are continued explicitly.
 - `cli`: `auditor links`, `auditor lists check`, `auditor explain`, `auditor.toml`, `--fail-on` exit code, per-rule severity overrides.
 - Progress lines on stderr; page bodies are not retained (references are extracted as each page arrives). Sampled resident memory on a sitemap of roughly two thousand pages: 715 MB and growing before the change, 46 to 112 MB at comparable points after it (not a measured peak).
 - `host-unverified`: URLs skipped by the circuit breaker are reported once per host instead of once per URL.
@@ -309,7 +312,6 @@ Implemented (workspace in `crates/`, 78 tests):
 
 Not implemented yet:
 
-- Browser recheck backend: the pipeline step, selection and report fields exist; the default backend is `NoBrowser`, so the report says it was skipped. Needs phase 0b/6.
 - `--insecure` for content analysis, auth (headers, cookies), `--resolve`, proxy options other than the environment variables.
 - Gzip sitemaps, `#fragment` anchors, `mailto`/`tel` syntax checks, JSON-LD URLs, charset detection (bodies are decoded as UTF-8).
 - All modules of section 6 other than link verification, protocol checks and lists.

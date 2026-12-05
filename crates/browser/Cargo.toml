@@ -1,0 +1,24 @@
+[package]
+name = "auditor-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auditor-net = { path = "../net" }
+url.workspace = true
+serde_json.workspace = true
+rustenium = "=1.1.15"
+rustenium-cdp-definitions = "=0.1.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+psl = "2.1.245"
+tempfile = "3.27.0"
+futures-util = "0.3.34"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+axum = "0.8.9"
+tempfile = "3.27.0"
+url.workspace = true
