@@ -22,7 +22,7 @@ Targets: Linux, Windows, macOS (x86_64 + aarch64 on macOS). Native only: **no WA
 - Resource classification by category (ad / analytics / cdn…). Reason: third-party-web is MIT, but its last dated update seen was 2024-07-01 and its data license is not declared separately. The inventory is **general** (see 6.2). May return later as a separate, opt-in feature.
 - Lighthouse (Node) as a dependency.
 - Embedding or auto-downloading browsers by default.
-- Antibot **evasion**: no browser-fingerprint spoofing, no captcha solving, no stealth plugins, no rotating proxies/IPs. Antibot responses are **detected and classified**, never bypassed (see 6.4).
+- Antibot evasion beyond one browser-style User-Agent retry for uncertain external links (see 6.4): no captcha solving, no fingerprint spoofing, no stealth plugins, no proxy/IP rotation, no vendor-specific bypass.
 
 ## 3. Execution modes
 
@@ -41,7 +41,7 @@ Targets: Linux, Windows, macOS (x86_64 + aarch64 on macOS). Native only: **no WA
 - `localhost` and private ranges are valid targets.
 - Scope is **explicit** (no default). Redirects leaving scope are not followed during crawl. External links are verified with a single request and never crawled.
 - Outbound traffic is limited to: the scope, external links being checked, and third-party resources downloaded to measure them. `--no-external` skips the last two.
-- Politeness: honors `robots.txt` by default (override needs an explicit flag), identifiable User-Agent, conservative rate limit and backoff. External hosts get their own per-host concurrency and rate limit (default 1–2 requests in flight), honor `Retry-After`, and trip a circuit breaker on repeated blocks (see 6.4).
+- Politeness: honors `robots.txt` by default (override needs an explicit flag), identifiable User-Agent (sole exception: one browser-style retry for uncertain external links, see 6.4), conservative rate limit and backoff. External hosts get their own per-host concurrency and rate limit (1–2 requests in flight), honor `Retry-After`, and trip a circuit breaker after repeated uncertain answers (see 6.4).
 - TLS verification: `--insecure` applies to **scope hosts only**. External links always keep verification so certificate problems stay reportable (see 6.4).
 
 ## 5. Sampling (default `--sample auto`)
@@ -58,9 +58,9 @@ Targets: Linux, Windows, macOS (x86_64 + aarch64 on macOS). Native only: **no WA
 |---|---|---|
 | Headers | Local grading with versioned rules: HSTS, CSP, `frame-ancestors`/XFO, Referrer-Policy, Permissions-Policy, COOP/COEP/CORP, cookie flags, `Cache-Control`, `Server`/`X-Powered-By`. Rules take securityheaders.com and MDN Observatory as *documented reference only* (never called) | Home + one page per template |
 | Resource inventory | See 6.2 | Static: global. Dynamic: sample |
-| Broken links/resources | Internal and external, missing `#fragment` anchors, `mailto`/`tel`, redirect chains and loops, TLS errors. Verdict taxonomy that separates `broken` from `blocked-antibot`/`unverified` (see 6.4). Keep per finding: page, section, zone (menu/footer/body), link text, verdict, confidence | Global |
+| Broken links/resources | Internal and external, missing `#fragment` anchors, `mailto`/`tel`, redirect chains and loops, TLS errors. Verdicts `ok`/`redirect`/`broken`/`uncertain` (the last covers third-party answers that may be antibot, see 6.4). Keep per finding: page, section, zone (menu/footer/body), link text, verdict | Global |
 | Protocol (transport) | `http://` references and whether an `https` equivalent exists, mixed content, scheme downgrades in redirects, scope reachable over plain HTTP, scheme mismatches (see 6.4) | Global |
-| Allow/deny lists | Cross-cutting policy: allow = trust, skip requests; deny = report every reference as an error (see 6.5) | Links, inventory, sitemap, redirects |
+| Allow/deny lists | `allow` skips link verification of known false positives; `deny` reports patterns found in the sitemap and in page references (see 6.5) | Links, sitemap, references |
 | HTML integrity | Parser errors: unclosed `<script>`/`<style>`/comment, duplicate ids, invalid nesting | Global |
 | Repeated JS | Duplicate URL, same library in different versions/CDNs, same hash under different URLs, **scripts loaded without their feature** (editable rules file `library → HTML markers`; see 10) | Global |
 | JS audit | Detect library + version (name, URL, content regex, retire.js-style) and match the embedded retire.js database. Flags EOL, known-vulnerable versions, undetectable versions. **Subject to license check (phase 0)** | Unique per script URL |
@@ -93,7 +93,7 @@ Question answered: *which resources does the page use, and which are still missi
 - **States:** `done` (allowed), `pending` (not allowed), `unknown-needs-dynamic` (static mode cannot conclude, e.g. `connect-src`). Each entry carries the policy mode (enforce / report-only); a `pending` under Report-Only is a *potential* violation.
 - **Per resource:** host, eTLD+1 (via `psl`), first/third party relative to scope, resource type, required directive, pages where it appears, evidence (URL, element, line).
 - **Hygiene:** `unused-allowance` flags allowed hosts never observed. *Candidate only*: static mode cannot see `connect-src`/`frame-src`.
-- **Lists (6.5):** `deny` matches are reported as `denied-reference` regardless of CSP state. `allow` matches are still listed (observation is free) but marked `trusted` and never requested by the auditor (no measurement, no JS audit fetch); those modules report `skipped (allowlisted)` for them. Allow never changes the `done`/`pending` CSP verdict. Optional `--strict-inventory`: any third-party host neither in the policy nor in `allow` yields `unlisted-host` (closed-world mode, off by default).
+- **Lists (6.5):** the inventory does not use `allow`. `deny` matches among the extracted references are reported as `denied-reference`, independent of the CSP verdict.
 
 ### 6.3 On-page SEO rules
 
@@ -107,101 +107,94 @@ Question answered: *which resources does the page use, and which are still missi
 
 ### 6.4 Link verification, protocol and antibot responses
 
-Verification runs once per unique normalized URL (host lowercased, IDNA, default port, fragment and trailing dot stripped). The verdict is cached on disk and referenced from every page that uses the URL. External checks count against `--budget`; `--no-external` skips them.
+Verification runs once per unique normalized URL (host lowercased, IDNA, default port, fragment and trailing dot stripped); the verdict is shared by every page that uses it. External checks count against `--budget`; `--no-external` skips them.
+
+**Fixed behavior.** There are no per-host or per-run variations and no flags that change how a link is judged. The user controls only which modules run (`--only`), the allow/deny lists (6.5) and the scope/auth options of section 4.
 
 **Pipeline**
 
-1. Lists (6.5): `deny` → finding, no request. `allow` → `skipped`, no request.
-2. `HEAD`; on 403/405/501 or connection reset, retry once with `GET` (headers plus a capped body read, default 64 KiB, enough for antibot fingerprints and soft-404 detection).
-3. Retry transient failures (timeouts, 5xx, 429) with exponential backoff and jitter, honoring `Retry-After`.
-4. Classify into a verdict.
+1. Lists (6.5): `deny` match → `denied`, no request. `allow` match → `skipped`, no request.
+2. `HEAD`. If the answer is 403/405/501 or the connection is reset, one `GET` follows (headers plus a body read capped at 64 KiB). This is a method fallback: many servers reject `HEAD`.
+3. Transient failures (timeout, 429, 5xx) are retried with exponential backoff and jitter, honoring `Retry-After`.
+4. External URLs whose outcome is still *unexpected* (below) are retried **once** with a browser-style User-Agent. The first attempt always uses the identifiable User-Agent of section 4. Evidence records both attempts and which User-Agent each used.
+5. Classify.
 
-**Verdicts** (every `Finding` also carries `confidence`: `confirmed` | `likely` | `inconclusive`)
+**Expected outcomes and verdicts**
 
-| Verdict | Meaning | Default severity |
-|---|---|---|
-| `ok` | final 2xx | — |
-| `redirect` | chain resolved; flags 301/308 (update the link), chains over N hops, loops, `https`→`http` hops | low |
-| `broken` | 404/410, NXDOMAIN, connection refused; subtypes `tls-expired`, `tls-hostname-mismatch`, `tls-untrusted` | error (TLS: warning) |
-| `forbidden` | 401/403 on a **scope** host (our own server answered) | warning |
-| `server-error` | 5xx after retries, no antibot fingerprint | warning, `likely` |
-| `blocked-antibot` | antibot fingerprint matched | info, **never counted as broken** |
-| `rate-limited` | 429 persisting after backoff | info |
-| `unverified` | external 401/403 without fingerprint, non-standard codes (e.g. 999), timeouts, SERVFAIL, circuit open | info, `inconclusive` |
-| `skipped` | allowlisted, `--no-external`, robots | — |
-| `denied` | deny-list match | error |
+A healthy link answers 2xx or a redirect; a dead link answers "not found" or fails in a clear way. Anything else is not conclusive: a third party may be rejecting the auditor (antibot/antiscraping) or may really be failing.
 
-`blocked-antibot`, `rate-limited` and `unverified` do **not** fail the CI threshold unless `fail_on_unverified = true`.
+| Final outcome | Verdict |
+|---|---|
+| 2xx | `ok` |
+| 3xx chain ending in a classified outcome | that outcome, plus a `redirect` finding (low) for 301/308 (update the link), loops, long chains and `https`→`http` hops |
+| 404, 410, 500, 502, 504, DNS NXDOMAIN, connection refused, TLS errors (`tls-expired`, `tls-hostname-mismatch`, `tls-untrusted`) | `broken` |
+| anything else: 401, 403, 405 after `GET`, 429 after backoff, 503, non-standard codes (e.g. 999), timeouts, DNS SERVFAIL, circuit open | `uncertain` |
+| allow match / `--no-external` | `skipped` |
+| deny match | `denied` |
 
-**Antibot detection** — editable `data/antibot.toml`, each rule = vendor + any-of signals:
-
-- status (403, 429, 503, 202, non-standard 999);
-- headers (e.g. `cf-mitigated: challenge`, `x-datadome`, `x-sucuri-id`, `x-amzn-waf-action`);
-- cookies (e.g. `_abck`, `incap_ses_*`/`visid_incap_*`, `datadome`, `_px*`);
-- body markers (e.g. "Just a moment…", `/cdn-cgi/challenge-platform/`, `captcha-delivery.com`, `px-captcha`, reCAPTCHA/hCaptcha/Turnstile scripts in a near-empty body).
-
-The seed list is **from memory and unverified** (see 12): validate against captured real responses in phase 0 and ship the corpus as test fixtures.
-
-**Escalation for `blocked-antibot`** (best effort, no evasion):
-
-- Per-host circuit breaker: after N consecutive blocks/429s from a host, stop probing it for this run; remaining URLs become `unverified (host-circuit-open)`.
-- Optional `--recheck-blocked` (default off, needs a browser): re-check once per host in the `dynamic` browser under budget. The browser does not hide automation and may still be challenged; a success turns the verdict to `ok`, otherwise it stays `blocked-antibot`.
-- Cross-run memory: verdict cache with TTL (default 7 days for `ok`/`blocked-antibot`; `broken` is re-checked every run). `diff` reports a URL that went from `ok` to `blocked-antibot` as *changed verdict*, not as a new error.
-- Per-host overrides: `[links.hosts."example.com"]` with `on_antibot = "ignore" | "report" | "error"`, `method`, `headers`, `timeout`, `max_rps`.
+- Scope hosts have no `uncertain`: our own server answering anything but 2xx/3xx is `broken` (status shown). The uncertain class exists because third parties are outside the auditor's control.
+- `uncertain` is severity `info`, so it stays below the default CI threshold (per-rule severity can change that). The finding states the observed status or error, both attempts, and a ready-to-paste `[[lists.allow]]` entry. Workflow: check the link manually once, then allow it so later runs stop spending requests on it.
+- Circuit breaker: after 5 consecutive `uncertain` answers from one external host, its remaining URLs in this run are `uncertain (host-circuit-open)` without requests.
+- No vendor fingerprints (Cloudflare, Akamai, DataDome…): matching headers, cookies and page text would only add a vendor label, needs maintenance, and could not be verified here. Classification is by status/error only. Cost: reports do not name the antibot vendor.
+- Whether the browser-style retry ever changes an outcome is unverified; phase 0d measures it, and step 4 is removed if it does not help.
 
 **Protocol checks**
 
-- `insecure-link`: any `http://` reference to a non-loopback, non-private host. Probe once per unique URL: the `https://` equivalent (same host, path and query), using the pipeline above.
-  - *Equivalent* means: final 2xx; final URL is `https` on the same registrable domain (www/non-www tolerated); valid TLS; same content-type class; no soft-404/parked-domain/login-wall fingerprint (baseline probe of a random path on the host). `--strict-equivalence` adds a size/hash comparison for scripts, CSS, fonts and images.
-  - `https-available`: fix = rewrite the scheme; evidence = probed URL, status, final URL. Severity: active resource (script, iframe, CSS) high; passive resource (image, media) medium; `<a href>` low.
-  - `https-redirects-elsewhere` / `https-unavailable`: nothing to fix by scheme; low/info so the team can decide.
-  - `https-probe-inconclusive`: the probe hit an antibot response or timeout.
-  - If the `http://` URL itself redirects to `https://`: `http-redirects-to-https`; fix = link to the final URL (no extra probe).
-- **Mixed content:** static detection in HTML (`src`, `srcset`, `<link>`, `<form action>`) and CSS `url()`; dynamic mode confirms via browser-reported blocked/upgraded requests (capability-gated). Never silenced by `allow` (6.5).
-- **Scope level:** scope reachable on `http://` without redirect to `https://` (non-loopback); scheme mismatch in canonical, `og:url`, hreflang, sitemap `loc`. Disabled for `localhost`/private scopes unless `--require-https`.
-- **Certificates:** for https references, report expired / hostname mismatch / untrusted or incomplete chain. Scope hosts also get `cert-expiring` (default 14 days).
-- **Other schemes:** `ftp:`, `file:`, `data:` and `javascript:` in `href` are flagged; `mailto`/`tel` syntax as before.
+- `insecure-link`: an `http://` reference to a host that is not loopback or private. For each unique one, the auditor requests the same host, path and query over `https://`. An https equivalent **exists** only when all hold:
+  1. after redirects the final status is 2xx;
+  2. the final URL is `https` on the same registrable domain (www/non-www accepted);
+  3. the certificate is valid;
+  4. the content type matches the `http` response;
+  5. the response differs from what a random non-existent path on that host returns (guards against parked domains and catch-all 200 pages).
+
+  Example: `http://example.org/app.js` → `https://example.org/app.js` answers 200 `application/javascript` and a random path on that host gives 404 → `https-available`.
+- Findings: `https-available` (fix: change the scheme; severity high for script/iframe/CSS on an https page, medium for images/media, low for `<a href>`); `https-unavailable` (https fails or is not equivalent: nothing to fix by scheme, info); `http-redirects-to-https` (the `http` URL itself redirects: link to the final URL, no extra probe). A probe whose outcome is unexpected is `uncertain`.
+- **Mixed content:** static detection in HTML (`src`, `srcset`, `<link>`, `<form action>`) and CSS `url()`; dynamic mode confirms with browser-reported blocked/upgraded requests (capability-gated).
+- **Scope level:** scope reachable over `http://` without redirect to `https://`; scheme mismatch in canonical, `og:url`, hreflang and sitemap `loc`. Loopback and private-range targets are never flagged for `http`.
+- **Certificates:** expired, hostname mismatch, untrusted or incomplete chain for any `https` reference; scope hosts also get `cert-expiring` (14 days).
+- **Other schemes:** `ftp:`, `file:`, `data:` and `javascript:` in `href` are flagged.
 
 ### 6.5 Allow/deny lists
 
-Two lists, one engine (`policy` crate), applied across modules. Naming: `allow`/`deny` in code, config, CLI and docs.
+Two lists with different jobs.
 
-| | Links / protocol | Inventory (6.2) | Sitemap / crawl |
-|---|---|---|---|
-| `allow` | no request; verdict `skipped (allowlisted)`; no network-derived finding | listed as `trusted`; never requested | sitemap URLs on allow are not verified |
-| `deny` | no request; every reference reported `denied-reference` (default `error`) | `denied-reference` regardless of CSP | `denied-url-published` for in-scope URLs found by crawl or sitemap |
+- **`allow` — skip verification of known false positives.** The link verifier makes no request for a matching URL and reports it as `skipped`. Typical case: a link to Instagram that works in a browser but that Instagram rejects when the auditor asks; a previous run reported it `uncertain`. Allowing it saves the request and removes the recurring noise.
+- **`deny` — report patterns that must not appear.** Any match is `denied-reference` (default severity `error`). Typical cases: a `/draft/**` page that ended up in the sitemap; a link to a site the organization no longer wants to reference.
 
-**Entry schema** (`auditor.toml`; exactly one matcher per entry):
+**Where each applies**
+
+- `allow`: only the link verifier's requests (6.4, including the https probe). Static findings about the reference itself (e.g. mixed content) are unaffected. No other module consults `allow`: JS audit, compression, performance, a11y and SEO still fetch and analyze those resources.
+- `deny`: pattern matching only, **no requests**, against: sitemap `loc` URLs (including those reached through a `sitemapindex`), in-scope URLs found by the crawl, and every reference extracted from pages (`a`, `link`, `script`, `img`/`srcset`, `source`, `iframe`, `form action`, meta refresh, canonical, `og:*`, hreflang, CSS `url()`). Evidence: matched entry, `reason`, and where it was found (sitemap file and line, or page, element and line).
+- Allow/deny for JS audit (by library name or version) and for other modules is **not defined here**; see section 11.
+
+**Entries** (`auditor.toml`; one matcher per entry; `reason` is free text shown in reports):
 
 ```toml
 [[lists.allow]]
-url        = "https://www.w3.org/TR/**"      # glob on the normalized absolute URL
-reason     = "stable standards URLs"
-applies_to = ["links", "inventory"]          # default: both
-expires    = "2027-06-30"                    # optional
-rules      = []                              # extra rule_ids to silence; default none
+host   = "www.instagram.com"
+reason = "rejects automated requests; verified manually"
+
+[[lists.allow]]
+url    = "https://www.w3.org/TR/**"
 
 [[lists.deny]]
-host     = "*.old-partner.example"           # also: prefix, regex (linear-time engine)
-reason   = "relationship ended"
-severity = "error"                           # default
-
-[[lists.deny]]
-path   = "/draft"                            # scope-relative; literal path enables probing
-probe  = true
+path   = "/draft/**"                 # relative to scope
 reason = "drafts must not be published"
+
+[[lists.deny]]
+host     = "*.old-partner.example"
+reason   = "relationship ended"
+severity = "error"                   # default
 ```
 
-**Rules**
+Matchers: `host` (exact, or `*.` for subdomains), `url` (glob on the normalized absolute URL), `path` (glob relative to scope), `regex` (linear-time engine). URLs are normalized before matching. If an URL matches both lists, `deny` wins.
 
-- Match on the normalized URL. Matcher kinds: `host` (exact or `*.` wildcard), `url` (glob), `prefix`, `path` (scope-relative glob), `regex`.
-- Precedence: **deny > allow > default**. `lists check` warns on overlaps.
-- Match points: every extracted reference (`a`, `link`, `script`, `img`/`srcset`, `source`, `iframe`, `form action`, meta refresh, canonical, `og:*`, hreflang, JSON-LD URLs, CSS `url()`, sitemap `loc`, robots `Sitemap`). `deny` also matches **every redirect hop** (a neutral link that ends on a denied host is reported with its chain). `allow` matches the reference URL only, never hops.
-- `allow` silences only network-derived verdicts (broken, https probe, antibot, skipped measurement). Static findings about the reference itself (mixed content, insecure scheme) stay unless the entry lists them in `rules`: allow means "I trust the target", not "I accept the reference".
-- `deny` with `probe = true` and a **literal** path: `GET` scope root + path. 2xx → `denied-url-published` (error); 401/403 → info; 404 → nothing. Compared against a random-path baseline to avoid false positives on SPAs and catch-all 200s. Honors robots/politeness like any scope request. Only literal paths can be probed; unlinked drafts at unlisted paths are not discoverable.
-- Transparency: the report always contains a `lists` section: skips per entry, `deny` hits, `unused-list-entry` (never matched in this run, info), `expired-list-entry` (warning). An allowlist never hides silently.
-- Sources: `auditor.toml`; `--allow`/`--deny <pattern>` (repeatable, shorthand host/glob); `--allow-file`/`--deny-file` (one entry per line, `#` comments) for lists shared across projects. All merged. `auditor lists check` lints (invalid regex, overlaps, expired, unused).
-- Not the same as `[scope] exclude`: exclude means "do not crawl, parse or report this URL"; allow/deny act on verification and reporting of references. Documented in `auditor explain lists`.
+**Report and tooling**
+
+- The report has a `lists` section: URLs skipped or matched per entry, so what was not verified is always visible, and entries that matched nothing in this run (`unused-list-entry`, info: the link or site changed and the entry can likely be deleted).
+- `auditor lists check` validates syntax and reports entries present in both lists.
+- Entries can also come from files referenced in `auditor.toml` (one entry per line, `#` comments) so lists can be shared across projects.
+- Different from `[scope] exclude`: exclude means "do not crawl, parse or report this URL"; allow only skips link verification, deny only reports.
 
 ## 7. Architecture
 
@@ -212,15 +205,15 @@ auditor/
     html/     parsing; static SEO/a11y/integrity rules
     csp/      CSP3 parser + evaluator (isolated, own test suite)
     policy/   URL normalization + allow/deny matcher (shared by net, html rules, inventory)
-    net/      crawler (reqwest + tokio + rustls), robots, per-host rate limit + circuit breaker, disk cache, verdict cache, link verifier, antibot classifier, auth/TLS/resolve
+    net/      crawler (reqwest + tokio + rustls), robots, per-host rate limit + circuit breaker, disk cache, link verifier, auth/TLS/resolve
     browser/  trait Browser; rustenium backends (CDP / BiDi), cdp-lite if the spike requires
     vulndb/   embedded retire.js reader + `db update`
     cli/      clap; `auditor.toml`
-  data/       rules, library markers, antibot fingerprints (antibot.toml), vulnerability DB snapshot
+  data/       rules, library markers, vulnerability DB snapshot
 ```
 
-- **Config:** `auditor.toml` (scope, auth, sampling, budget, per-rule severity, `[lists]`, `[links.hosts]`). Credentials only via environment variables, never in the file.
-- **Output:** JSON is the source of truth (versioned schema). Each `Finding` has `rule_id`, severity, `confidence` (`confirmed`/`likely`/`inconclusive`), affected pages, **reproducible evidence**, explanation, suggested fix. Also JSONL streaming, CSV, SARIF (CI). `auditor explain <rule_id>` documents each rule. The JSON must carry enough evidence for an agent to write the finding without re-querying the site.
+- **Config:** `auditor.toml` (scope, auth, sampling, budget, per-rule severity, `[lists]`). Credentials only via environment variables, never in the file.
+- **Output:** JSON is the source of truth (versioned schema). Each `Finding` has `rule_id`, severity, affected pages, **reproducible evidence**, explanation, suggested fix. Also JSONL streaming, CSV, SARIF (CI). `auditor explain <rule_id>` documents each rule. The JSON must carry enough evidence for an agent to write the finding without re-querying the site.
 - **Exit codes:** configurable severity threshold, for CI.
 - **Build:** linux (gnu + musl), windows (msvc), macOS (x86_64 + aarch64); `rustls`, no mandatory C libs; CI matrix on native runners; publish binaries.
 
@@ -231,22 +224,22 @@ auditor/
 - E2E: a fixtures site served locally with known defects + JSON golden files; browser tests only where Chromium exists in CI.
 - Cross-platform CI matrix on the 3 OSes.
 - Behaviors to preserve from the prior scripts (see 10): each becomes a test case.
-- Link fixtures server: `HEAD`→405, Cloudflare-like challenge (403/503 + markers), 429 with `Retry-After`, non-standard 999, 200 soft-404, parked-domain page, redirect to another host.
-- Protocol fixtures: http/https pairs (equivalent; https redirects elsewhere; https soft-404; https unavailable); local CA with expired, hostname-mismatch and untrusted certificates.
-- Lists: precedence, normalization (case, port, trailing dot, IDNA), deny on redirect hop, allow not matching hops, `expires`, `unused-list-entry`, probe against an SPA catch-all baseline.
+- Link fixtures server: `HEAD`→405, 403, 429 with `Retry-After`, 503, non-standard 999, timeout, 404/410/500, redirect chains and loops, and a host that rejects the identifiable User-Agent but accepts a browser-style one.
+- Protocol fixtures: http/https pairs (equivalent; https redirects elsewhere; https catch-all 200 or parked page; https unavailable); local CA with expired, hostname-mismatch and untrusted certificates.
+- Lists: normalization (case, port, trailing dot, IDNA), `deny` over sitemap URLs/page references/crawled URLs, `allow` producing no request, precedence, `unused-list-entry`.
 
 ## 9. Phases and acceptance criteria
 
 | # | Phase | Done when |
 |---|---|---|
 | 0 | **Pre-checks** (a) license of the retire.js database — if not open source, drop the JS audit; (b) rustenium spike; (c) rustenium builds on the 3 OSes | Written verdict per item; backend chosen |
-| 0d | **Antibot corpus:** capture real challenge/block responses (headers, cookies, bodies) from the vendors in `data/antibot.toml` | Each seed fingerprint is marked verified or unverified; corpus stored as fixtures |
+| 0d | **Third-party rejection check:** against a few well-known hosts that reject automated requests, record the statuses returned and whether the browser-style User-Agent retry changes the outcome | Written verdict; step 4 of 6.4 kept or removed; observed statuses added as fixtures |
 | 1 | **Core:** `Finding` model, config, CLI, `static` crawler with cache, auth/TLS/resolve | Crawl a local fixtures site incl. an authenticated page and a `--resolve` target; `policy` crate (normalization, allow/deny, `lists check`) green; per-host rate limit and circuit breaker tested |
 | 2 | **Headers + CSP evaluator** | CSP suite green; headers report on fixtures matches golden |
 | 3 | **Inventory `done`/`pending`** (static) | Fixture with a known policy yields expected `done`/`pending`/`unknown-needs-dynamic` |
 | 4 | **Links, HTML integrity, local indexability, sitemap, SEO** | Every rule in 6.3 has a passing good/bad test; link verdict taxonomy, protocol checks (6.4) and list semantics (6.5) pass their fixtures |
 | 5 | **Repeated JS, JS audit, compression** | Preserved behaviors (10) reproduced as tests |
-| 6 | **`dynamic` on Chromium (CDP):** runtime resources, CSP violations, lab Web Vitals, axe-core, full dynamic inventory, opt-in `--recheck-blocked` | Median of N runs stable within a stated tolerance on fixtures |
+| 6 | **`dynamic` on Chromium (CDP):** runtime resources, CSP violations, lab Web Vitals, axe-core, full dynamic inventory | Median of N runs stable within a stated tolerance on fixtures |
 | 7 | **Firefox via BiDi** (a11y + resources) — only if spike item (e) passes | Same fixtures pass on Firefox for supported capabilities |
 | 8 | **Operations:** `diff` between runs (new/resolved), SARIF, binary releases | Release workflow produces 3-OS binaries |
 
@@ -285,10 +278,10 @@ The scripts that motivated this tool (not available in the new repo). Reproduce 
 2. **Project name** — not decided.
 3. **Resource classification** — currently out of v1; revisit only as a separate opt-in feature with dated, visibly-versioned data.
 4. **Rustenium vs cdp-lite for Chromium** — default: rustenium if the spike passes, otherwise cdp-lite; rustenium stays the candidate for Firefox.
-5. **Link verification defaults** — proposed: `--recheck-blocked` off; `--insecure` scoped to scope hosts; https equivalence = status + domain + content-type + soft-404 fingerprint (no byte comparison unless `--strict-equivalence`); `allow` does not silence mixed content. Confirm or change.
+5. **Allow/deny for other modules** — undefined. JS audit lists would be keyed by library name and version (not by URL); performance, compression and inventory may need their own. Design when phase 5 starts; until then no module besides link verification and `deny` reference matching consults the lists.
 
 ## 12. Facts verified vs. not verified
 
 Verified (web search, this session): rustenium is MIT and covers BiDi + CDP for Chrome/Firefox; per its listing Chrome BiDi goes through chromedriver while CDP is direct; cdp-lite is MIT; third-party-web repo is MIT with last dated data update 2024-07-01.
 
-**Not verified:** rustenium raw-CDP surface and maturity (docs.rs unreachable from the session); Firefox BiDi without geckodriver; retire.js database license; current Firefox CDP/BiDi status; MPL-2.0 implications for embedding axe-core; every antibot signature in 6.4 (header, cookie and body-marker names are from memory, vendors change them); whether a headless browser recheck resolves a meaningful share of `blocked-antibot` cases.
+**Not verified:** rustenium raw-CDP surface and maturity (docs.rs unreachable from the session); Firefox BiDi without geckodriver; retire.js database license; current Firefox CDP/BiDi status; MPL-2.0 implications for embedding axe-core; whether the "expected outcomes" set in 6.4 (which statuses count as `broken` vs `uncertain`) fits real third parties; whether the browser-style User-Agent retry changes any outcome.
