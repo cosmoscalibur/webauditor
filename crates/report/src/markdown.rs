@@ -90,6 +90,66 @@ pub fn render(m: &Model) -> String {
         o.push_str("\n## Quick wins\n\n");
         o.push_str(&table(&quick));
     }
+    if let Some(c) = &m.coverage.crawl {
+        let _ = writeln!(
+            o,
+            "\n## Coverage of this run\n\nCrawl modules analyzed {} pages ({}).",
+            fmt_int(c.analyzed),
+            if c.targeted {
+                format!("only pages matching {}", c.include.join(", "))
+            } else {
+                "every page the sitemaps list".into()
+            }
+        );
+        for u in &c.unmatched_include {
+            let _ = writeln!(o, "- no page matched `{u}`");
+        }
+    }
+    if let Some(d) = &m.coverage.dynamic {
+        let _ = writeln!(
+            o,
+            "\n## Coverage of the browser sample\n\n{} of {} candidate pages, random seed `{}`.\n",
+            d.pages.len(),
+            fmt_int(d.universe),
+            d.seed
+        );
+        o.push_str("| Category | Pages | Why |\n|---|---|---|\n");
+        let _ = writeln!(
+            o,
+            "| mandatory | {} | `--url` and `--include`, always |",
+            d.mandatory
+        );
+        let _ = writeln!(
+            o,
+            "| failed | {} | failed earlier, not clean since; at most {} of {} |",
+            d.failed, d.failed_quota, d.budget
+        );
+        let _ = writeln!(
+            o,
+            "| random | {} | random, least recently audited first |",
+            d.random
+        );
+        let _ = writeln!(
+            o,
+            "| expanded | {} | their template's sample disagreed |",
+            d.expanded
+        );
+        o.push_str("\nCompare runs on the mandatory and failed pages; findings seen only on random pages are marked `random`.\n");
+        for u in &d.unmatched_include {
+            let _ = writeln!(o, "- no page matched `{u}`");
+        }
+        if d.pages_probed > 0 {
+            let _ = writeln!(
+                o,
+                "\nInteractions: {} pages probed, {} controls clicked ({} threw), {} left alone, {} write request(s) blocked.",
+                d.pages_probed,
+                d.controls_clicked,
+                d.controls_failing,
+                d.controls_skipped.values().sum::<usize>(),
+                d.writes_blocked
+            );
+        }
+    }
     o.push_str("\n## Overview\n\n```\n");
     for (k, v) in &m.by_severity {
         let _ = writeln!(
@@ -115,6 +175,13 @@ pub fn render(m: &Model) -> String {
         }
         for r in m.resolved.iter().take(30) {
             let _ = writeln!(o, "- resolved: {}", r.title);
+        }
+        if !m.not_retested.is_empty() {
+            let _ = writeln!(
+                o,
+                "- {} earlier cause(s) not re-tested: their pages were not audited this run",
+                m.not_retested.len()
+            );
         }
     }
     o.push_str("\n## Causes by section\n");

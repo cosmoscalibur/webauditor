@@ -11,3 +11,4 @@ pub mod page_js;
 
 pub use chromium::{ChromiumOptions, ChromiumRechecker};
 pub use driver::{CaptureKind, CaptureRequest, ChromiumDriver, PageCapture, Profile, Resource};
+pub use page_js::ProbeConfig;

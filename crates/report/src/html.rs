@@ -150,10 +150,16 @@ fn bars(rows: &[(String, f64, String, &str)], max: f64) -> String {
 }
 
 fn action_row(rank: usize, g: &Group, with_change: bool) -> String {
-    let change = match (with_change, g.change) {
-        (true, Some("new")) => " <span class=\"new small\">new</span>",
-        _ => "",
+    let mut change = match (with_change, g.change) {
+        (true, Some("new")) => " <span class=\"new small\">new</span>".to_string(),
+        _ => String::new(),
     };
+    if g.scope != "crawl" {
+        change.push_str(&format!(
+            " <span class=\"muted small\">{} pages</span>",
+            g.scope
+        ));
+    }
     format!(
         "<tr><td>{rank}</td><td>{}</td><td>{}</td><td><a href=\"#g-{}\">{}</a>{change}<div class=\"small\">{}</div><div class=\"muted small\">{}</div></td><td class=\"n\">{} <span class=\"muted\">({})</span></td><td>{}</td><td>{}</td></tr>",
         prio(g.priority),
@@ -254,6 +260,108 @@ fn group_details(g: &Group) -> String {
     s
 }
 
+fn coverage_section(m: &Model) -> String {
+    let mut o = String::from("<h2>Coverage of this run</h2>");
+    if let Some(c) = &m.coverage.crawl {
+        let what = if c.targeted {
+            format!(
+                "only the pages matching {} (and <code>--url</code>)",
+                c.include
+                    .iter()
+                    .map(|i| format!("<code>{}</code>", esc(i)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            "every page the sitemaps list".to_string()
+        };
+        let _ = write!(
+            o,
+            "<p>Crawl modules analyzed <strong>{}</strong> pages: {what}.</p>",
+            fmt_int(c.analyzed)
+        );
+        if !c.unmatched_include.is_empty() {
+            let _ = write!(
+                o,
+                "<p class=\"new\">No page matched: {}.</p>",
+                c.unmatched_include
+                    .iter()
+                    .map(|i| esc(i))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    if let Some(d) = &m.coverage.dynamic {
+        let _ = write!(
+            o,
+            "<p>Browser modules audited <strong>{}</strong> of {} candidate pages. Random part seed: <code>{}</code> (the same seed and history repeat the selection).</p>",
+            d.pages.len(),
+            fmt_int(d.universe),
+            d.seed
+        );
+        o.push_str("<div class=\"tbl\"><table><thead><tr><th>Category</th><th class=\"n\">Pages</th><th>Why they are in the sample</th></tr></thead><tbody>");
+        let rows = [
+            ("mandatory", d.mandatory, "Always audited: <code>--url</code> and <code>--include</code>.".to_string()),
+            ("failed", d.failed, format!("Failed (error or high) in an earlier run and not audited clean since; at most {} of the {} pages the sample could add.", d.failed_quota, d.budget)),
+            ("random", d.random, "Chosen at random, least recently audited first.".to_string()),
+            ("expanded", d.expanded, "Added because the sampled pages of their template disagreed about a serious finding.".to_string()),
+        ];
+        for (name, n, why) in rows {
+            let _ = write!(
+                o,
+                "<tr><td>{name}</td><td class=\"n\">{n}</td><td>{why}</td></tr>"
+            );
+        }
+        o.push_str("</tbody></table></div>");
+        let _ = write!(
+            o,
+            "<p class=\"small muted\">Compare runs on the mandatory and failed pages. A finding seen only on random pages is marked <em>random</em>: the next run may not look at those pages, so its absence is not a resolution.{}</p>",
+            if d.carried_missing > 0 {
+                format!(
+                    " {} earlier failure(s) are no longer in the sitemaps.",
+                    d.carried_missing
+                )
+            } else {
+                String::new()
+            }
+        );
+        if !d.unmatched_include.is_empty() {
+            let _ = write!(
+                o,
+                "<p class=\"new\">No page matched: {}.</p>",
+                d.unmatched_include
+                    .iter()
+                    .map(|i| esc(i))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if d.pages_probed > 0 {
+            let skipped: Vec<String> = d
+                .controls_skipped
+                .iter()
+                .map(|(k, v)| format!("{v} {k}"))
+                .collect();
+            let _ = write!(
+                o,
+                "<p><strong>Interactions.</strong> {} pages probed, {} controls clicked ({} threw an error), {} left alone{}; {} write request(s) blocked. Clicks happen only on the browser sample.</p>",
+                d.pages_probed,
+                d.controls_clicked,
+                d.controls_failing,
+                d.controls_skipped.values().sum::<usize>(),
+                if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", skipped.join(", "))
+                },
+                d.writes_blocked
+            );
+        }
+    }
+    o
+}
+
 pub fn render(m: &Model) -> String {
     let mut o = String::new();
     let _ = write!(
@@ -314,6 +422,9 @@ pub fn render(m: &Model) -> String {
         o.push_str(&actions_table(&quick, m.has_baseline));
     }
 
+    if m.coverage.crawl.is_some() || m.coverage.dynamic.is_some() {
+        o.push_str(&coverage_section(m));
+    }
     o.push_str("<h2>Overview</h2><h3>Findings by severity</h3>");
     o.push_str(&severity_bar(m));
     o.push_str("<h3 style=\"margin-top:24px\">Root causes by section</h3>");
@@ -378,6 +489,13 @@ pub fn render(m: &Model) -> String {
                 &new.iter().take(15).copied().collect::<Vec<_>>(),
                 false,
             ));
+        }
+        if !m.not_retested.is_empty() {
+            let _ = write!(
+                o,
+                "<p class=\"muted\">{} earlier cause(s) are not in this run, but their pages were not audited this time, so they are not counted as resolved.</p>",
+                m.not_retested.len()
+            );
         }
         if !m.resolved.is_empty() {
             o.push_str("<h3>Resolved</h3><ul>");

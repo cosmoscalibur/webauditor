@@ -23,7 +23,7 @@ use url::Url;
 
 use crate::{
     chromium::{ChromiumOptions, Mode, Session, launch},
-    page_js::{AXE, AXE_RUN, PROBE},
+    page_js::{AXE, AXE_RUN, ProbeConfig, probe_script},
 };
 
 /// Declared network and CPU profile of a performance run.
@@ -92,7 +92,7 @@ pub enum CaptureKind {
         /// Injected as `Content-Security-Policy-Report-Only` on every document.
         candidate_csp: Option<String>,
         /// Click the page's controls afterwards and report the errors they raise.
-        probe: bool,
+        probe: Option<ProbeConfig>,
     },
 }
 
@@ -583,8 +583,11 @@ async fn capture(s: &mut Session, req: &CaptureRequest) -> Result<PageCapture, S
             out.axe = report.and_then(|t| serde_json::from_str(&t).ok());
         }
         // Last, because clicking changes the page. A click that navigates away loses the answer.
-        if let CaptureKind::Inspect { probe: true, .. } = &req.kind {
-            out.probe = eval_string(s.browser.evaluate_script(PROBE, true).await)
+        if let CaptureKind::Inspect {
+            probe: Some(cfg), ..
+        } = &req.kind
+        {
+            out.probe = eval_string(s.browser.evaluate_script(&probe_script(cfg), true).await)
                 .ok()
                 .flatten()
                 .and_then(|t| serde_json::from_str(&t).ok());

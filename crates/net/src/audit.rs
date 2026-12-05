@@ -71,6 +71,9 @@ pub struct AuditConfig {
     pub verify_links: bool,
     /// Reuse pages from earlier runs (see `cache`).
     pub cache: Option<Arc<crate::cache::PageCache>>,
+    /// Pages the audit is asked to cover. When not empty, only these (plus `pages`) are
+    /// analyzed, and only their references are verified.
+    pub include: auditor_policy::Include,
 }
 
 impl AuditConfig {
@@ -90,6 +93,7 @@ impl AuditConfig {
             analyzers: Vec::new(),
             verify_links: true,
             cache: None,
+            include: auditor_policy::Include::default(),
         }
     }
 }
@@ -237,6 +241,8 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
     let mut records: BTreeMap<String, LinkRecord> = BTreeMap::new();
     let mut col = Collector::default();
     let mut lastmods: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let targeted = !cfg.include.is_empty();
+    let mut listed_pages: Vec<Url> = Vec::new();
 
     // robots.txt of every scope origin.
     let mut robots: HashMap<String, Robot> = HashMap::new();
@@ -328,6 +334,13 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
                     if let (false, Some(lm)) = (is_index, &loc.lastmod) {
                         lastmods.insert(u.to_string(), lm.clone());
                     }
+                    if !is_index {
+                        listed_pages.push(u.clone());
+                        // A targeted audit covers the requested pages and what they reference.
+                        if targeted && !cfg.include.matches(&u) {
+                            continue;
+                        }
+                    }
                     col.add(
                         u.clone(),
                         Ref {
@@ -369,6 +382,30 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
         }
     }
 
+    // Pages named exactly by an include entry are audited even when no sitemap lists them.
+    for u in cfg.include.literal_urls() {
+        col.add(
+            u.clone(),
+            Ref {
+                occ: Occurrence {
+                    page: u.to_string(),
+                    element: "seed".into(),
+                    attribute: "--include".into(),
+                    line: None,
+                    zone: None,
+                    section: None,
+                    text: None,
+                },
+                kind: None,
+                page_https: u.scheme() == "https",
+            },
+        );
+        page_candidates.insert(u.to_string());
+        listed_pages.push(u);
+    }
+    listed_pages.extend(cfg.pages.iter().cloned());
+    let unmatched_include = cfg.include.unmatched(&listed_pages);
+
     // Pages in scope that are neither listed nor disallowed are fetched and analyzed.
     let mut to_fetch: Vec<Url> = Vec::new();
     for key in &page_candidates {
@@ -389,6 +426,7 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
         &cfg.progress,
         format!("sitemaps: {} pages to analyze", to_fetch.len()),
     );
+    let analyzed_pages: Vec<String> = to_fetch.iter().map(Url::to_string).collect();
     let page_total = to_fetch.len();
     let page_done = AtomicUsize::new(0);
     // References are extracted as each page arrives so that bodies are not kept.
@@ -678,6 +716,29 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
     }
     if let Some(cache) = &cfg.cache {
         modules.insert("cache".to_string(), cache.summary());
+    }
+    modules.insert(
+        "selection".to_string(),
+        json!({
+            "targeted": targeted,
+            "include": cfg.include.labels(),
+            "unmatched_include": unmatched_include,
+            "analyzed": analyzed_pages.len(),
+        }),
+    );
+    let mut analyzed_sorted = analyzed_pages;
+    analyzed_sorted.sort();
+    modules.insert("pages".to_string(), json!(analyzed_sorted));
+    for label in &unmatched_include {
+        findings.push(finding(
+            "include-unmatched",
+            Severity::Info,
+            label,
+            format!("The include pattern `{label}` matches no page"),
+            Some("Check the pattern, or add the page with --url.".into()),
+            Vec::new(),
+            json!({}),
+        ));
     }
     for (raw, occs) in &col.invalid {
         findings.push(finding(

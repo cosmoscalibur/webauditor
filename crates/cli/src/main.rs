@@ -13,7 +13,7 @@ use auditor_net::{
 };
 use auditor_policy::{Policy, Scope, normalize};
 use clap::{Args, Parser, Subcommand};
-use config::{Loaded, build_lists, load, parse_http_url};
+use config::{Loaded, build_include, build_lists, load, parse_http_url};
 
 #[derive(Parser)]
 #[command(name = "auditor", version, about = "Local-first web auditor")]
@@ -63,8 +63,27 @@ struct ListsArgs {
     deny: Vec<String>,
 }
 
+/// Which pages to cover and where to keep the record of the run.
+#[derive(Args, Clone, Default)]
+struct SelectArgs {
+    /// Pages to audit, always: `/path/**`, `https://host/page`, `regex:<re>` or a host.
+    /// Same syntax as `--allow`. With sitemaps they are matched against the pages listed
+    /// there; with `static` and `links` only these pages (and `--url`) are then analyzed.
+    /// Repeatable.
+    #[arg(long)]
+    include: Vec<String>,
+    /// File with one include pattern per line (`#` comments).
+    #[arg(long)]
+    include_file: Option<PathBuf>,
+    /// Directory where each run leaves one JSON file; `dynamic` reads it to retest earlier failures.
+    #[arg(long)]
+    history: Option<PathBuf>,
+}
+
 #[derive(Args)]
 struct LinksArgs {
+    #[command(flatten)]
+    select: SelectArgs,
     #[command(flatten)]
     lists: ListsArgs,
     /// Origin of the audited site, e.g. https://example.org. Repeatable. Required.
@@ -191,6 +210,8 @@ enum StaticModule {
 
 #[derive(Args)]
 struct StaticArgs {
+    #[command(flatten)]
+    select: SelectArgs,
     /// Config file (default: ./auditor.toml when present).
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -236,6 +257,7 @@ enum Module {
     Csp,
     A11y,
     Health,
+    Interact,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -246,6 +268,8 @@ enum ProfileArg {
 
 #[derive(Args)]
 struct DynamicArgs {
+    #[command(flatten)]
+    select: SelectArgs,
     /// Config file (default: ./auditor.toml when present).
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -255,11 +279,24 @@ struct DynamicArgs {
     /// Sitemap URL to draw pages from. Repeatable.
     #[arg(long)]
     sitemap: Vec<String>,
-    /// `auto` (seeds plus three pages per template), `all`, or a number of pages.
-    #[arg(long, default_value = "auto")]
-    sample: auditor_dynamic::sampling::SampleMode,
+    /// `auto` (three pages per template), `all`, a number of pages, or `none` (only the
+    /// mandatory pages). Default: `auto`, or `none` when `--include` is given.
+    /// Mandatory pages (`--url`, `--include`) are always audited and count toward it; earlier
+    /// failures take up to half of the rest, and random pages fill the remainder.
+    #[arg(long)]
+    sample: Option<auditor_dynamic::sampling::SampleMode>,
+    /// Seed of the random part of the sample (default: a new one, recorded in the report).
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Most controls clicked per page by the `interact` module.
+    #[arg(long)]
+    interact_max: Option<usize>,
+    /// Do not click controls whose text, id, classes or link contain this (or `regex:<re>`).
+    /// Repeatable.
+    #[arg(long)]
+    interact_exclude: Vec<String>,
     /// Modules to run.
-    #[arg(long, value_delimiter = ',', default_values = ["perf", "csp", "a11y", "health"])]
+    #[arg(long, value_delimiter = ',', default_values = ["perf", "csp", "a11y", "health", "interact"])]
     only: Vec<Module>,
     /// Network and CPU profile of the performance runs.
     #[arg(long, value_enum, default_value = "mobile")]
@@ -367,18 +404,23 @@ fn audit_config(args: &LinksArgs, loaded: &Loaded) -> Result<AuditConfig, String
     if origins.is_empty() {
         return Err("the scope is explicit: pass --scope <origin> or set [scope].origins".into());
     }
-    let scope = Scope::new(
-        origins
-            .iter()
-            .map(|o| {
-                parse_http_url(o, "scope origin").and_then(|u| {
-                    normalize(u.as_str()).ok_or_else(|| format!("invalid scope origin `{o}`"))
-                })
+    let origin_urls = origins
+        .iter()
+        .map(|o| {
+            parse_http_url(o, "scope origin").and_then(|u| {
+                normalize(u.as_str()).ok_or_else(|| format!("invalid scope origin `{o}`"))
             })
-            .collect::<Result<Vec<_>, _>>()?,
-    );
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let scope = Scope::new(origin_urls.clone());
     let lists = build_lists(loaded, &args.lists.allow, &args.lists.deny)?;
     let mut audit = AuditConfig::new(Arc::new(Policy::new(lists, scope)));
+    audit.include = build_include(
+        loaded,
+        &args.select.include,
+        args.select.include_file.as_deref(),
+        &origin_urls,
+    )?;
     audit.progress = Some(Arc::new(|line| eprintln!("{line}")));
     for s in args.sitemap.iter().chain(&cfg.seeds.sitemaps) {
         audit.sitemaps.push(parse_http_url(s, "sitemap")?);
@@ -386,8 +428,13 @@ fn audit_config(args: &LinksArgs, loaded: &Loaded) -> Result<AuditConfig, String
     for p in args.url.iter().chain(&cfg.seeds.pages) {
         audit.pages.push(parse_http_url(p, "page")?);
     }
-    if audit.sitemaps.is_empty() && audit.pages.is_empty() {
-        return Err("nothing to audit: pass --sitemap or --url, or set [seeds]".into());
+    if audit.sitemaps.is_empty()
+        && audit.pages.is_empty()
+        && audit.include.literal_urls().is_empty()
+    {
+        return Err(
+            "nothing to audit: pass --sitemap, --url or an exact --include, or set [seeds]".into(),
+        );
     }
     audit.no_external = args.no_external || cfg.run.no_external;
     audit.ignore_robots = args.ignore_robots || cfg.run.ignore_robots;
@@ -442,6 +489,7 @@ fn make_rechecker(args: &LinksArgs, loaded: &Loaded) -> Box<dyn Rechecker> {
 fn links(args: LinksArgs) -> Result<ExitCode, String> {
     let loaded = load(args.lists.config.as_deref())?;
     let audit = audit_config(&args, &loaded)?;
+    let started = auditor_history::now_rfc3339();
     let rechecker = make_rechecker(&args, &loaded);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -449,6 +497,30 @@ fn links(args: LinksArgs) -> Result<ExitCode, String> {
         .map_err(|e| e.to_string())?;
     let report = runtime.block_on(run(audit, rechecker.as_ref()))?;
     drop(rechecker); // stops the browser, if one was started
+    if let Some(dir) = history_dir(&args.select.history, &loaded) {
+        let params = [
+            ("command", serde_json::json!("links")),
+            ("scope", strings(&args.scope)),
+            ("sitemaps", strings(&args.sitemap)),
+            ("urls", strings(&args.url)),
+            ("include", strings(&args.select.include)),
+            ("no_external", serde_json::json!(args.no_external)),
+            ("ignore_robots", serde_json::json!(args.ignore_robots)),
+            ("budget", serde_json::json!(args.budget)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        save_history(
+            &dir,
+            auditor_history::Kind::Links,
+            &started,
+            params,
+            &crawl_pages(&report),
+            None,
+            &report.findings,
+        )?;
+    }
 
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     match &args.output {
@@ -533,11 +605,67 @@ fn dynamic(args: DynamicArgs) -> Result<ExitCode, String> {
     for u in args.sitemap.iter().chain(&cfg.seeds.sitemaps) {
         audit.sitemaps.push(parse_http_url(u, "sitemap")?);
     }
-    audit.sample = args.sample.clone();
+    // The scope of path patterns: the origins of what is audited.
+    let mut origins: Vec<url::Url> = audit
+        .sitemaps
+        .iter()
+        .chain(&audit.urls)
+        .filter_map(|u| normalize(&u.origin().ascii_serialization()))
+        .collect();
+    origins.sort();
+    origins.dedup();
+    audit.include = build_include(
+        &loaded,
+        &args.select.include,
+        args.select.include_file.as_deref(),
+        &origins,
+    )?;
+    audit.sample = args.sample.clone().unwrap_or(if audit.include.is_empty() {
+        auditor_dynamic::sampling::SampleMode::Auto
+    } else {
+        auditor_dynamic::sampling::SampleMode::None
+    });
+    audit.seed = args.seed;
+    if let Some(n) = args.interact_max.or(cfg.interact.max) {
+        audit.interact_max = n;
+    }
+    audit.interact_exclude = cfg
+        .interact
+        .exclude
+        .iter()
+        .chain(&args.interact_exclude)
+        .cloned()
+        .collect();
+    if let Some(dir) = history_dir(&args.select.history, &loaded) {
+        let (runs, warnings) = auditor_history::load(&dir, auditor_history::Kind::Dynamic);
+        for w in warnings {
+            eprintln!("history: {w}");
+        }
+        let memory = auditor_history::memory(&runs);
+        eprintln!(
+            "history: {} earlier run(s), {} page(s) still failing",
+            runs.len(),
+            memory.carried.len()
+        );
+        audit.memory = auditor_dynamic::sampling::Memory {
+            carried: memory
+                .carried
+                .iter()
+                .map(|c| auditor_dynamic::sampling::CarriedPage {
+                    url: c.url.clone(),
+                    severity: c.severity,
+                    failing_runs: c.failing_runs,
+                })
+                .collect(),
+            age: memory.age.into_iter().collect(),
+        };
+    }
+    let started = auditor_history::now_rfc3339();
     audit.perf = args.only.contains(&Module::Perf);
     audit.csp = args.only.contains(&Module::Csp);
     audit.a11y = args.only.contains(&Module::A11y);
     audit.health = args.only.contains(&Module::Health);
+    audit.interact = args.only.contains(&Module::Interact);
     audit.profile = match args.profile {
         ProfileArg::Mobile => auditor_browser::Profile::Mobile,
         ProfileArg::Desktop => auditor_browser::Profile::Desktop,
@@ -565,7 +693,60 @@ fn dynamic(args: DynamicArgs) -> Result<ExitCode, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    let sample_label = audit.sample.to_string();
     let report = runtime.block_on(auditor_dynamic::run(audit))?;
+    if let Some(dir) = history_dir(&args.select.history, &loaded) {
+        let only: Vec<String> = args
+            .only
+            .iter()
+            .filter_map(|m| clap::ValueEnum::to_possible_value(m).map(|v| v.get_name().to_string()))
+            .collect();
+        let params = [
+            ("command", serde_json::json!("dynamic")),
+            ("urls", strings(&args.url)),
+            ("sitemaps", strings(&args.sitemap)),
+            ("include", strings(&args.select.include)),
+            ("sample", serde_json::json!(sample_label)),
+            ("seed", serde_json::json!(report.selection.seed)),
+            ("only", strings(&only)),
+            ("profile", serde_json::json!(report.profile)),
+            ("runs", serde_json::json!(args.runs)),
+            ("interact_max", serde_json::json!(args.interact_max)),
+            ("interact_exclude", strings(&args.interact_exclude)),
+            (
+                "csp_file",
+                serde_json::json!(args.csp_file.as_ref().map(|p| p.display().to_string())),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let pages: Vec<(String, String, String)> = report
+            .pages
+            .iter()
+            .map(|p| {
+                (
+                    p.url.clone(),
+                    p.selected_as.clone(),
+                    if p.performance.is_some() || p.inspected {
+                        "audited"
+                    } else {
+                        "not-captured"
+                    }
+                    .to_string(),
+                )
+            })
+            .collect();
+        save_history(
+            &dir,
+            auditor_history::Kind::Dynamic,
+            &started,
+            params,
+            &pages,
+            Some(report.selection.clone()),
+            &report.findings,
+        )?;
+    }
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     match &args.output {
         Some(path) => fs::write(path, json + "\n")
@@ -621,6 +802,7 @@ fn read_policy(path: &std::path::Path) -> Result<String, String> {
 fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
     let loaded = load(args.config.as_deref())?;
     let links = LinksArgs {
+        select: args.select.clone(),
         lists: ListsArgs {
             config: args.config.clone(),
             allow: Vec::new(),
@@ -640,6 +822,7 @@ fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
         output: None,
     };
     let mut audit = audit_config(&links, &loaded)?;
+    let started = auditor_history::now_rfc3339();
     // Only the pages are fetched; links are not verified.
     audit.verify_links = false;
     if args.only.contains(&StaticModule::A11y) {
@@ -681,6 +864,37 @@ fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let report = runtime.block_on(run(audit, &auditor_net::recheck::NoBrowser))?;
+    if let Some(dir) = history_dir(&args.select.history, &loaded) {
+        let only: Vec<String> = args
+            .only
+            .iter()
+            .filter_map(|m| clap::ValueEnum::to_possible_value(m).map(|v| v.get_name().to_string()))
+            .collect();
+        let params = [
+            ("command", serde_json::json!("static")),
+            ("scope", strings(&args.scope)),
+            ("sitemaps", strings(&args.sitemap)),
+            ("urls", strings(&args.url)),
+            ("include", strings(&args.select.include)),
+            ("only", strings(&only)),
+            (
+                "csp_file",
+                serde_json::json!(args.csp_file.as_ref().map(|p| p.display().to_string())),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        save_history(
+            &dir,
+            auditor_history::Kind::Static,
+            &started,
+            params,
+            &crawl_pages(&report),
+            None,
+            &report.findings,
+        )?;
+    }
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     match &args.output {
         Some(path) => fs::write(path, json + "\n")
@@ -708,4 +922,57 @@ fn static_audit(args: StaticArgs) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// `--history`, else `[run].history` of the config file.
+fn history_dir(arg: &Option<PathBuf>, loaded: &Loaded) -> Option<PathBuf> {
+    arg.clone().or_else(|| {
+        loaded.config.run.history.as_ref().map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                loaded.base.join(p)
+            }
+        })
+    })
+}
+
+fn strings(values: &[String]) -> serde_json::Value {
+    serde_json::json!(values)
+}
+
+/// Pages a crawl run analyzed, as history records.
+fn crawl_pages(report: &Report) -> Vec<(String, String, String)> {
+    report
+        .modules
+        .get("pages")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u.as_str())
+        .map(|u| (u.to_string(), "crawl".to_string(), "audited".to_string()))
+        .collect()
+}
+
+fn save_history(
+    dir: &std::path::Path,
+    kind: auditor_history::Kind,
+    started: &str,
+    parameters: std::collections::BTreeMap<String, serde_json::Value>,
+    pages: &[(String, String, String)],
+    selection: Option<auditor_model::dynamic::SelectionSummary>,
+    findings: &[auditor_model::Finding],
+) -> Result<(), String> {
+    let mut run = auditor_history::Run::new(
+        kind,
+        started,
+        &auditor_history::now_rfc3339(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    run.parameters = parameters;
+    run.selection = selection;
+    run.record(pages, findings);
+    let path = auditor_history::write(dir, &run)?;
+    eprintln!("history: {}", path.display());
+    Ok(())
 }

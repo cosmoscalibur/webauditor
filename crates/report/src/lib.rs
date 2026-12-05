@@ -64,6 +64,11 @@ pub struct Group {
     pub sample_pages: Vec<String>,
     /// `new` or `persistent` when a baseline was given.
     pub change: Option<&'static str>,
+    /// `crawl` (every page of the crawl), `fixed` (found on a mandatory page or an earlier
+    /// failure of a browser run) or `random` (only on randomly sampled pages).
+    pub scope: &'static str,
+    #[serde(skip)]
+    pub all_pages: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +100,48 @@ pub struct Resolved {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CoveragePage {
+    pub url: String,
+    pub category: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CrawlCoverage {
+    pub analyzed: usize,
+    pub targeted: bool,
+    pub include: Vec<String>,
+    pub unmatched_include: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DynamicCoverage {
+    pub seed: u64,
+    pub universe: usize,
+    pub budget: usize,
+    pub failed_quota: usize,
+    pub mandatory: usize,
+    pub failed: usize,
+    pub random: usize,
+    pub expanded: usize,
+    pub carried_missing: usize,
+    pub include: Vec<String>,
+    pub unmatched_include: Vec<String>,
+    pub pages: Vec<CoveragePage>,
+    pub pages_probed: usize,
+    pub controls_clicked: usize,
+    pub controls_skipped: BTreeMap<String, usize>,
+    pub writes_blocked: usize,
+    pub controls_failing: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Coverage {
+    pub crawl: Option<CrawlCoverage>,
+    pub dynamic: Option<DynamicCoverage>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Model {
     pub title: String,
@@ -111,6 +158,9 @@ pub struct Model {
     pub inventory: Vec<InvRow>,
     pub libraries: BTreeMap<String, BTreeMap<String, usize>>,
     pub resolved: Vec<Resolved>,
+    /// In the baseline, absent now, but its pages were not audited this time: not a resolution.
+    pub not_retested: Vec<Resolved>,
+    pub coverage: Coverage,
     pub has_baseline: bool,
 }
 
@@ -221,13 +271,73 @@ fn inventory_rows(entries: &Value) -> Vec<InvRow> {
         .unwrap_or_default()
 }
 
-/// Group ids present in a baseline run.
-pub fn group_ids(inputs: &[Input]) -> BTreeMap<String, String> {
-    let (groups, ..) = build_groups(inputs);
-    groups.into_iter().map(|g| (g.id, g.title)).collect()
+/// Which pages a run really audited, so that absence of a finding is only read as a
+/// resolution where the page was looked at again.
+#[derive(Debug, Default)]
+pub struct Audited {
+    /// `Some` when the crawl was restricted to the pages it lists.
+    pub crawl: Option<BTreeSet<String>>,
+    pub dynamic: BTreeSet<String>,
+    /// Browser pages that were mandatory or earlier failures.
+    pub fixed: BTreeSet<String>,
 }
 
-fn build_groups(inputs: &[Input]) -> (Vec<Group>, usize, usize) {
+pub fn audited(inputs: &[Input]) -> Audited {
+    let mut a = Audited::default();
+    for i in inputs {
+        match origin_of(&i.value) {
+            Origin::Dynamic => {
+                for p in i.value["pages"].as_array().into_iter().flatten() {
+                    let Some(url) = p["url"].as_str() else {
+                        continue;
+                    };
+                    if p["inspected"] == true || p["performance"].is_object() {
+                        a.dynamic.insert(url.to_string());
+                    }
+                    if matches!(p["selected_as"].as_str(), Some("mandatory" | "failed")) {
+                        a.fixed.insert(url.to_string());
+                    }
+                }
+            }
+            Origin::Crawl => {
+                if i.value["modules"]["selection"]["targeted"] == true {
+                    let set = a.crawl.get_or_insert_with(BTreeSet::new);
+                    for p in i.value["modules"]["pages"].as_array().into_iter().flatten() {
+                        set.extend(p.as_str().map(str::to_string));
+                    }
+                }
+            }
+        }
+    }
+    a
+}
+
+/// A group of the baseline run: what it was and where it was seen.
+pub struct BaseGroup {
+    pub title: String,
+    pub origin: Origin,
+    pub pages: BTreeSet<String>,
+}
+
+/// Groups of a baseline run by id.
+pub fn group_ids(inputs: &[Input]) -> BTreeMap<String, BaseGroup> {
+    let (groups, ..) = build_groups(inputs, &audited(inputs));
+    groups
+        .into_iter()
+        .map(|g| {
+            (
+                g.id,
+                BaseGroup {
+                    title: g.title,
+                    origin: g.origin,
+                    pages: g.all_pages,
+                },
+            )
+        })
+        .collect()
+}
+
+fn build_groups(inputs: &[Input], audited: &Audited) -> (Vec<Group>, usize, usize) {
     let mut crawl_pages = 0usize;
     let mut dynamic_pages = 0usize;
     for i in inputs {
@@ -328,7 +438,13 @@ fn build_groups(inputs: &[Input]) -> (Vec<Group>, usize, usize) {
                 score,
                 priority: priority(score),
                 examples: a.examples,
-                sample_pages: a.pages.into_iter().take(PAGE_SAMPLE).collect(),
+                scope: match a.origin {
+                    Origin::Crawl => "crawl",
+                    Origin::Dynamic if a.pages.iter().any(|p| audited.fixed.contains(p)) => "fixed",
+                    Origin::Dynamic => "random",
+                },
+                sample_pages: a.pages.iter().take(PAGE_SAMPLE).cloned().collect(),
+                all_pages: a.pages,
                 change: None,
             }
         })
@@ -357,9 +473,11 @@ impl Ord for Origin2 {
 }
 
 pub fn build(title: &str, generated: &str, inputs: &[Input], baseline: Option<&[Input]>) -> Model {
-    let (mut groups, crawl_pages, dynamic_pages) = build_groups(inputs);
+    let audited_now = audited(inputs);
+    let (mut groups, crawl_pages, dynamic_pages) = build_groups(inputs, &audited_now);
     let base_ids = baseline.map(group_ids);
     let mut resolved = Vec::new();
+    let mut not_retested = Vec::new();
     if let Some(base) = &base_ids {
         for g in &mut groups {
             g.change = Some(if base.contains_key(&g.id) {
@@ -369,13 +487,27 @@ pub fn build(title: &str, generated: &str, inputs: &[Input], baseline: Option<&[
             });
         }
         let now: BTreeSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
-        for (id, title) in base {
-            if !now.contains(id.as_str()) {
-                resolved.push(Resolved {
-                    id: id.clone(),
-                    rule_id: String::new(),
-                    title: title.clone(),
-                });
+        for (id, bg) in base {
+            if now.contains(id.as_str()) {
+                continue;
+            }
+            // Absent now is a resolution only where the pages were looked at again.
+            let retested = match bg.origin {
+                Origin::Crawl => audited_now
+                    .crawl
+                    .as_ref()
+                    .is_none_or(|set| bg.pages.iter().all(|p| set.contains(p))),
+                Origin::Dynamic => bg.pages.iter().all(|p| audited_now.dynamic.contains(p)),
+            };
+            let entry = Resolved {
+                id: id.clone(),
+                rule_id: String::new(),
+                title: bg.title.clone(),
+            };
+            if retested {
+                resolved.push(entry);
+            } else {
+                not_retested.push(entry);
             }
         }
     }
@@ -453,8 +585,89 @@ pub fn build(title: &str, generated: &str, inputs: &[Input], baseline: Option<&[
         inventory,
         libraries,
         resolved,
+        not_retested,
+        coverage: coverage(inputs),
         has_baseline: baseline.is_some(),
     }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect()
+}
+
+/// What each kind of input says about the pages it covered.
+fn coverage(inputs: &[Input]) -> Coverage {
+    let mut cov = Coverage::default();
+    for i in inputs {
+        let v = &i.value;
+        match origin_of(v) {
+            Origin::Crawl => {
+                let sel = &v["modules"]["selection"];
+                if sel.is_object() {
+                    cov.crawl = Some(CrawlCoverage {
+                        analyzed: sel["analyzed"].as_u64().unwrap_or(0) as usize,
+                        targeted: sel["targeted"] == true,
+                        include: strings(&sel["include"]),
+                        unmatched_include: strings(&sel["unmatched_include"]),
+                    });
+                }
+            }
+            Origin::Dynamic => {
+                let sel = &v["selection"];
+                let n = |k: &str| sel[k].as_u64().unwrap_or(0) as usize;
+                let mut d = DynamicCoverage {
+                    seed: sel["seed"].as_u64().unwrap_or(0),
+                    universe: n("universe"),
+                    budget: n("budget"),
+                    failed_quota: n("failed_quota"),
+                    mandatory: n("mandatory"),
+                    failed: n("failed"),
+                    random: n("random"),
+                    expanded: n("expanded"),
+                    carried_missing: n("carried_missing"),
+                    include: strings(&sel["include"]),
+                    unmatched_include: strings(&sel["unmatched_include"]),
+                    ..Default::default()
+                };
+                for p in v["pages"].as_array().into_iter().flatten() {
+                    d.pages.push(CoveragePage {
+                        url: p["url"].as_str().unwrap_or("").into(),
+                        category: p["selected_as"].as_str().unwrap_or("").into(),
+                        outcome: if p["inspected"] == true || p["performance"].is_object() {
+                            "audited"
+                        } else {
+                            "not-captured"
+                        }
+                        .into(),
+                    });
+                    let it = &p["interactions"];
+                    if it.is_object() {
+                        d.pages_probed += 1;
+                        d.controls_clicked += it["clicked"].as_u64().unwrap_or(0) as usize;
+                        d.writes_blocked += it["blocked"].as_u64().unwrap_or(0) as usize;
+                        for s in it["skipped"].as_array().into_iter().flatten() {
+                            *d.controls_skipped
+                                .entry(s["reason"].as_str().unwrap_or("other").to_string())
+                                .or_default() += 1;
+                        }
+                        d.controls_failing += it["results"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|r| r["errors"].as_array().is_some_and(|e| !e.is_empty()))
+                            .count();
+                    }
+                }
+                d.pages.sort_by(|a, b| a.url.cmp(&b.url));
+                cov.dynamic = Some(d);
+            }
+        }
+    }
+    cov
 }
 
 pub fn today() -> String {

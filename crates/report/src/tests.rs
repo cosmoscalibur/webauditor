@@ -234,3 +234,94 @@ fn the_start_list_does_not_fill_up_with_one_rule() {
         .unwrap();
     assert!(g.subject.starts_with("https://dead.example/"));
 }
+
+fn dynamic_run(pages: &[(&str, &str)], findings: Vec<Value>) -> Input {
+    Input {
+        name: "dyn".into(),
+        value: json!({
+            "browser": "x",
+            "summary": {"pages_captured": pages.len()},
+            "selection": {"seed": 42, "universe": 100, "budget": 9, "failed_quota": 4, "mandatory": 1, "failed": 1, "random": 1, "expanded": 0, "include": ["path=/a"], "unmatched_include": ["path=/zzz"]},
+            "pages": pages.iter().map(|(u, c)| json!({"url": u, "selected_as": c, "inspected": true,
+                "interactions": {"clicked": 3, "blocked": 1, "results": [{"selector": "div", "text": "Copiar", "errors": [{"message": "x"}]}], "skipped": [{"reason": "destructive"}]}})).collect::<Vec<_>>(),
+            "inventory": [],
+            "findings": findings,
+        }),
+    }
+}
+
+#[test]
+fn findings_on_random_pages_only_are_marked_and_coverage_is_summarized() {
+    let fixed = finding(
+        "a11y-image-alt",
+        "error",
+        "https://s.example/a",
+        "img",
+        vec![("https://s.example/a", "img")],
+    );
+    let random = finding(
+        "a11y-label",
+        "error",
+        "https://s.example/r",
+        "label",
+        vec![("https://s.example/r", "input")],
+    );
+    let run = dynamic_run(
+        &[
+            ("https://s.example/a", "mandatory"),
+            ("https://s.example/r", "random"),
+        ],
+        vec![fixed, random],
+    );
+    let m = build("T", "d", &[crawl(vec![], 10), run], None);
+    let scope = |rule: &str| m.groups.iter().find(|g| g.rule_id == rule).unwrap().scope;
+    assert_eq!(
+        (scope("a11y-image-alt"), scope("a11y-label")),
+        ("fixed", "random")
+    );
+    let d = m.coverage.dynamic.as_ref().unwrap();
+    assert_eq!(
+        (
+            d.seed,
+            d.pages_probed,
+            d.controls_clicked,
+            d.controls_failing,
+            d.writes_blocked
+        ),
+        (42, 2, 6, 2, 2)
+    );
+    assert_eq!(d.controls_skipped["destructive"], 2);
+    let html = html::render(&m);
+    assert!(
+        html.contains("Coverage of this run")
+            && html.contains("<code>42</code>")
+            && html.contains("path=/zzz")
+    );
+    assert!(markdown::render(&m).contains("random seed `42`"));
+}
+
+#[test]
+fn absence_is_a_resolution_only_where_the_page_was_audited_again() {
+    let bad = finding(
+        "a11y-image-alt",
+        "error",
+        "https://s.example/a",
+        "img",
+        vec![("https://s.example/a", "img")],
+    );
+    let base = [dynamic_run(
+        &[("https://s.example/a", "mandatory")],
+        vec![bad],
+    )];
+    // Next run audited a different page: the cause is gone from the list but not resolved.
+    let next = [dynamic_run(
+        &[("https://s.example/other", "random")],
+        vec![],
+    )];
+    let m = build("T", "d", &next, Some(&base));
+    assert_eq!((m.resolved.len(), m.not_retested.len()), (0, 1));
+    // Audited again and clean: resolved.
+    let again = [dynamic_run(&[("https://s.example/a", "failed")], vec![])];
+    let m = build("T", "d", &again, Some(&base));
+    assert_eq!((m.resolved.len(), m.not_retested.len()), (1, 0));
+}

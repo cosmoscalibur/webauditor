@@ -5,12 +5,17 @@ use std::{
     time::Duration,
 };
 
-use auditor_browser::{CaptureKind, CaptureRequest, ChromiumDriver, ChromiumOptions, Profile};
+use auditor_browser::{
+    CaptureKind, CaptureRequest, ChromiumDriver, ChromiumOptions, ProbeConfig, Profile,
+};
 use auditor_csp::ResourceKind;
 use auditor_html::extract;
 use auditor_model::{
     Finding, Severity,
-    dynamic::{DynamicPage, DynamicReport, DynamicSummary, PagePerformance, PerfRun},
+    dynamic::{
+        DynamicPage, DynamicReport, DynamicSummary, PageInteractions, PagePerformance, PerfRun,
+        SelectionSummary,
+    },
 };
 use auditor_net::{
     audit::Progress,
@@ -18,7 +23,7 @@ use auditor_net::{
     sitemap::{self, Sitemap},
     verify::{Verifier, VerifierConfig},
 };
-use auditor_policy::Scope;
+use auditor_policy::{Include, Scope};
 use futures_util::stream::{self, StreamExt};
 use serde_json::json;
 use url::Url;
@@ -39,6 +44,17 @@ pub struct DynamicConfig {
     pub a11y: bool,
     /// Runtime health: script errors, failed subresources, oversized images, unused code.
     pub health: bool,
+    /// Click the page's controls (bounded, side effects blocked) and report the errors.
+    pub interact: bool,
+    pub interact_max: usize,
+    /// Controls whose text, id, classes or link match are not clicked.
+    pub interact_exclude: Vec<String>,
+    /// Pages that are always audited, on top of `urls`.
+    pub include: Include,
+    /// What earlier runs say about the pages.
+    pub memory: sampling::Memory,
+    /// Seed of the random part of the sample; a fresh one when `None`.
+    pub seed: Option<u64>,
     /// Browsers inspecting pages at the same time (performance runs are always serial).
     pub browsers: usize,
     pub profile: Profile,
@@ -63,6 +79,12 @@ impl DynamicConfig {
             csp: true,
             a11y: true,
             health: true,
+            interact: true,
+            interact_max: ProbeConfig::default().max_clicks,
+            interact_exclude: Vec::new(),
+            include: Include::default(),
+            memory: sampling::Memory::default(),
+            seed: None,
             browsers: std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4)),
             profile: Profile::Mobile,
             runs: 3,
@@ -81,6 +103,7 @@ impl DynamicConfig {
             (self.csp, "csp"),
             (self.a11y, "a11y"),
             (self.health, "health"),
+            (self.interact, "interact"),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -394,7 +417,10 @@ async fn inspect_phase(
             kind: CaptureKind::Inspect {
                 axe: cfg.a11y,
                 candidate_csp: candidate.clone(),
-                probe: cfg.health,
+                probe: cfg.interact.then(|| ProbeConfig {
+                    max_clicks: cfg.interact_max,
+                    exclude: cfg.interact_exclude.clone(),
+                }),
             },
             timeout: cfg.capture_timeout,
             quiet: Duration::from_millis(1500),
@@ -437,6 +463,13 @@ async fn inspect_phase(
             if cfg.health {
                 p.findings.extend(health::findings(url, &capture));
             }
+            if cfg.interact {
+                p.findings.extend(health::click_findings(url, &capture));
+            }
+            p.page.interactions = capture
+                .probe
+                .clone()
+                .and_then(|v| serde_json::from_value::<PageInteractions>(v).ok());
         }
     }
     Ok(p)
@@ -464,7 +497,7 @@ async fn process_batch(
                 .map_err(fail)?;
         }
     }
-    if cfg.csp || cfg.a11y || cfg.health {
+    if cfg.csp || cfg.a11y || cfg.health || cfg.interact {
         let done = std::sync::atomic::AtomicUsize::new(0);
         let results: Vec<Result<(usize, Partial), String>> =
             stream::iter(partials.into_iter().enumerate())
@@ -497,8 +530,10 @@ async fn process_batch(
 }
 
 pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
-    if cfg.urls.is_empty() && cfg.sitemaps.is_empty() {
-        return Err("nothing to audit: give at least one --url or --sitemap".into());
+    if cfg.urls.is_empty() && cfg.sitemaps.is_empty() && cfg.include.literal_urls().is_empty() {
+        return Err(
+            "nothing to audit: give at least one --url, --sitemap or exact --include".into(),
+        );
     }
     let verifier = Verifier::new(
         HttpClient::new(&cfg.client)?,
@@ -508,37 +543,71 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
 
     let mut candidates = sitemap_pages(&verifier, &cfg.sitemaps, &cfg.progress).await;
     candidates.extend(cfg.urls.iter().cloned());
+    candidates.extend(cfg.include.literal_urls());
     let candidates: Vec<Url> = candidates
         .into_iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let strata: Vec<Stratum> = if cfg.sample == SampleMode::All {
-        sampling::build_strata(
+    let mandatory: Vec<Url> = cfg
+        .urls
+        .iter()
+        .cloned()
+        .chain(
+            candidates
+                .iter()
+                .filter(|u| cfg.include.matches(u))
+                .cloned(),
+        )
+        .collect();
+    let unmatched_include = cfg.include.unmatched(&candidates);
+    let universe = candidates.len();
+    let strata: Vec<Stratum> = match cfg.sample {
+        // Nothing to spread: only the mandatory pages are audited.
+        SampleMode::None => Vec::new(),
+        SampleMode::All => sampling::build_strata(
             candidates
                 .iter()
                 .cloned()
                 .map(|u| (u, "-".to_string()))
                 .collect(),
-        )
-    } else {
-        sampling::build_strata(classify(&verifier, candidates, &cfg.progress).await)
+        ),
+        _ => sampling::build_strata(classify(&verifier, candidates, &cfg.progress).await),
     };
-    let mut selected = sampling::select(&cfg.urls, &strata, &cfg.sample);
+    let seed = cfg.seed.unwrap_or_else(sampling::fresh_seed);
+    let chosen = sampling::select(&mandatory, &strata, &cfg.sample, &cfg.memory, seed);
     say(
         &cfg.progress,
         format!(
-            "auditing {} pages in {} strata",
-            selected.len(),
-            strata.len()
+            "auditing {} pages in {} strata (seed {seed}): {} mandatory, {} earlier failures, {} random",
+            chosen.selections.len(),
+            strata.len(),
+            chosen
+                .selections
+                .iter()
+                .filter(|s| s.selected_as == "mandatory")
+                .count(),
+            chosen
+                .selections
+                .iter()
+                .filter(|s| s.selected_as == "failed")
+                .count(),
+            chosen
+                .selections
+                .iter()
+                .filter(|s| s.selected_as == "random")
+                .count(),
         ),
     );
+    for label in &unmatched_include {
+        say(&cfg.progress, format!("include `{label}` matches no page"));
+    }
 
     let pool = Pool::new(&cfg);
     let mut outcomes: Vec<PageOutcome> = Vec::new();
     let mut expanded_strata: HashSet<String> = HashSet::new();
     let mut done: HashSet<String> = HashSet::new();
-    let mut queue: Vec<Selection> = std::mem::take(&mut selected);
+    let mut queue: Vec<Selection> = chosen.selections.clone();
     let mut round = 0;
     loop {
         let batch: Vec<Selection> = queue
@@ -608,6 +677,17 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
         }
     }
     let mut findings: Vec<Finding> = outcomes.iter().flat_map(|o| o.findings.clone()).collect();
+    for label in &unmatched_include {
+        findings.push(finding(
+            "include-unmatched",
+            Severity::Info,
+            label,
+            format!("The include pattern `{label}` matches no page"),
+            Some("Check the pattern, or add the page with --url.".into()),
+            Vec::new(),
+            json!({}),
+        ));
+    }
     for (policy, (pages, observed)) in &by_policy {
         findings.extend(csp::unused_allowances(policy, pages, observed));
     }
@@ -623,6 +703,7 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
             .then_with(|| a.url.cmp(&b.url))
     });
     let pages: Vec<DynamicPage> = outcomes.into_iter().map(|o| o.page).collect();
+    let count = |category: &str| pages.iter().filter(|p| p.selected_as == category).count();
     let mut summary = DynamicSummary {
         pages_requested: pages.len(),
         pages_captured: pages
@@ -645,6 +726,19 @@ pub async fn run(cfg: DynamicConfig) -> Result<DynamicReport, String> {
         modules: cfg.modules(),
         browser: browser_version,
         summary,
+        selection: SelectionSummary {
+            seed,
+            universe,
+            budget: chosen.budget,
+            failed_quota: chosen.failed_quota,
+            mandatory: count("mandatory"),
+            failed: count("failed"),
+            random: count("random"),
+            expanded: count("expanded"),
+            carried_missing: chosen.carried_missing,
+            include: cfg.include.labels(),
+            unmatched_include,
+        },
         pages,
         inventory: inventory.finish(),
         findings,

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use auditor_browser::{
-    CaptureKind, CaptureRequest, ChromiumDriver, ChromiumOptions, Profile, detect,
+    CaptureKind, CaptureRequest, ChromiumDriver, ChromiumOptions, ProbeConfig, Profile, detect,
 };
 use axum::{Router, body::Body, extract::Request, http::header, response::Response};
 use url::Url;
@@ -195,7 +195,7 @@ async fn csp_violations_and_headers_are_captured() {
             CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: None,
-                probe: false,
+                probe: None,
             },
         ))
         .await
@@ -240,7 +240,7 @@ async fn a_candidate_policy_is_evaluated_as_report_only() {
             CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: Some("script-src 'none'; img-src 'self'".into()),
-                probe: false,
+                probe: None,
             },
         ))
         .await
@@ -271,7 +271,7 @@ async fn axe_reports_accessibility_violations() {
             CaptureKind::Inspect {
                 axe: true,
                 candidate_csp: None,
-                probe: false,
+                probe: None,
             },
         ))
         .await
@@ -299,7 +299,7 @@ async fn inspection_measures_unused_script_and_style_bytes() {
             CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: None,
-                probe: false,
+                probe: None,
             },
         ))
         .await
@@ -336,7 +336,7 @@ async fn probing_finds_controls_that_throw_and_leaves_risky_ones_alone() {
             CaptureKind::Inspect {
                 axe: false,
                 candidate_csp: None,
-                probe: true,
+                probe: Some(ProbeConfig::default()),
             },
         ))
         .await
@@ -360,7 +360,7 @@ async fn probing_finds_controls_that_throw_and_leaves_risky_ones_alone() {
         "{probe}"
     );
     // The destructive-looking control was skipped, not clicked.
-    assert!(probe["skipped"].as_u64().unwrap() >= 1, "{probe}");
+    assert!(!probe["skipped"].as_array().unwrap().is_empty(), "{probe}");
     // A write request made by a click never reached the server.
     assert_eq!(probe["blocked"], 1, "{probe}");
     assert!(

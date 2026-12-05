@@ -136,6 +136,7 @@ version = "0.1.0"
 dependencies = [
  "auditor-browser",
  "auditor-dynamic",
+ "auditor-history",
  "auditor-model",
  "auditor-net",
  "auditor-policy",
@@ -173,6 +174,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "auditor-history"
+version = "0.1.0"
+dependencies = [
+ "auditor-model",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

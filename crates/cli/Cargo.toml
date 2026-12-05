@@ -16,6 +16,7 @@ auditor-browser = { path = "../browser" }
 auditor-dynamic = { path = "../dynamic" }
 auditor-static = { path = "../static" }
 auditor-report = { path = "../report" }
+auditor-history = { path = "../history" }
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true

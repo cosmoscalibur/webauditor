@@ -127,8 +127,13 @@ fn auditor(args: &[&str], dir: Option<&Path>) -> Output {
 }
 
 fn json(out: &Output) -> serde_json::Value {
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)))
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {} (stderr: {})",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
 }
 
 fn rules(report: &serde_json::Value) -> Vec<String> {
@@ -634,5 +639,117 @@ fn the_page_cache_revalidates_instead_of_downloading_again() {
     assert_eq!(second["modules"]["cache"]["fetched"], 0);
     // The analysis of the cached copy is identical.
     assert_eq!(rules(&first), rules(&second));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn include_limits_static_to_the_requested_pages_and_reports_unmatched_patterns() {
+    let base = serve();
+    let sitemap = format!("{base}/sitemap.xml");
+    let out = auditor(
+        &[
+            "static",
+            "--scope",
+            &base,
+            "--sitemap",
+            &sitemap,
+            "--only",
+            "html",
+            "--include",
+            "/page",
+            "--include",
+            "/nothing/**",
+            "--fail-on",
+            "error",
+        ],
+        None,
+    );
+    let report = json(&out);
+    let pages: Vec<String> = report["modules"]["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(pages, vec![format!("{base}/page")]);
+    assert_eq!(report["modules"]["selection"]["targeted"], true);
+    assert_eq!(
+        report["modules"]["selection"]["unmatched_include"][0],
+        "path=/nothing/**"
+    );
+    assert!(rules(&report).iter().any(|r| r == "include-unmatched"));
+
+    // Without include the whole sitemap is analyzed.
+    let all = json(&auditor(
+        &[
+            "static",
+            "--scope",
+            &base,
+            "--sitemap",
+            &sitemap,
+            "--only",
+            "html",
+        ],
+        None,
+    ));
+    assert_eq!(all["modules"]["pages"].as_array().unwrap().len(), 2);
+
+    // A path that no sitemap lists is audited when it is named exactly.
+    let named = json(&auditor(
+        &[
+            "static",
+            "--scope",
+            &base,
+            "--include",
+            "/static-page",
+            "--only",
+            "html",
+        ],
+        None,
+    ));
+    assert_eq!(named["modules"]["pages"][0], format!("{base}/static-page"));
+}
+
+#[test]
+fn every_run_leaves_one_stable_history_file() {
+    let base = serve();
+    let page = format!("{base}/static-page");
+    let dir = std::env::temp_dir().join(format!("auditor-hist-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let out = auditor(
+        &[
+            "static",
+            "--scope",
+            &base,
+            "--url",
+            &page,
+            "--history",
+            dir.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(out.status.code().is_some());
+    let files: Vec<_> = fs::read_dir(dir.join("runs/static"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name().unwrap().to_str().unwrap().to_string();
+    assert!(name.ends_with("Z-static.json"), "{name}");
+    let run: serde_json::Value = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(run["schema"], "auditor-history/1");
+    assert_eq!(run["kind"], "static");
+    assert_eq!(run["parameters"]["command"], "static");
+    assert_eq!(run["pages"][0]["url"], page);
+    assert_eq!(run["pages"][0]["category"], "crawl");
+    // The page has an image without alt text (an error): it is recorded as a failure.
+    let failures = run["pages"][0]["failures"].as_array().unwrap();
+    assert!(
+        failures
+            .iter()
+            .any(|f| f["rule_id"] == "a11y-static-img-alt"),
+        "{failures:?}"
+    );
+    assert!(run["summary"]["pages_failing"].as_u64().unwrap() >= 1);
     let _ = fs::remove_dir_all(&dir);
 }

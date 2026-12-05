@@ -539,6 +539,12 @@ pub const RULES: &[Rule] = &[
         explanation: "Found by clicking up to 25 visible buttons, role=button elements, pointer-cursor elements and `#` links on the loaded page, one after another. Side effects are blocked while it runs: non-GET requests, beacons, `window.open` and form submissions never leave the page, and elements that look destructive (log out, delete, pay, submit, download) are skipped. Evidence names the element and the error.",
     },
     Rule {
+        id: "include-unmatched",
+        severity: Severity::Info,
+        summary: "An `--include` pattern matched no page.",
+        explanation: "Patterns are matched against the sitemap pages and the `--url` pages; an entry that names one page exactly (a URL, or a path under the scope) is audited even when no sitemap lists it.",
+    },
+    Rule {
         id: "a11y-<axe-rule>",
         severity: Severity::Warning,
         summary: "An accessibility rule of axe-core failed.",

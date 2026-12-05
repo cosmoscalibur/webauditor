@@ -84,13 +84,69 @@ pub struct PageA11y {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClickError {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub message: String,
+    pub source: Option<String>,
+    pub line: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClickResult {
+    pub selector: String,
+    pub text: String,
+    pub errors: Vec<ClickError>,
+    #[serde(rename = "hashChange", default)]
+    pub hash_change: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SkippedControl {
+    pub selector: String,
+    pub text: String,
+    /// `destructive`, `excluded` or `limit`.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageInteractions {
+    pub clicked: usize,
+    /// Write requests that clicks tried to make and that were blocked.
+    pub blocked: usize,
+    pub results: Vec<ClickResult>,
+    pub skipped: Vec<SkippedControl>,
+}
+
+/// How the pages of a dynamic run were chosen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelectionSummary {
+    /// Seed of the random part: the same seed and history repeat the selection.
+    pub seed: u64,
+    /// Pages the sitemaps and seeds offered.
+    pub universe: usize,
+    /// Pages the sample may add on top of the mandatory ones.
+    pub budget: usize,
+    /// Most pages of the budget that may go to earlier failures.
+    pub failed_quota: usize,
+    pub mandatory: usize,
+    pub failed: usize,
+    pub random: usize,
+    pub expanded: usize,
+    /// Earlier failures that are no longer in the sitemaps.
+    pub carried_missing: usize,
+    pub include: Vec<String>,
+    pub unmatched_include: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DynamicPage {
     pub url: String,
     pub final_url: Option<String>,
     pub status: Option<u16>,
     /// First path segment plus template fingerprint.
     pub stratum: String,
-    /// `seed`, `sample` or `expanded`.
+    /// `mandatory`, `failed`, `random` or `expanded`.
     pub selected_as: String,
     pub performance: Option<PagePerformance>,
     pub csp: Option<PageCsp>,
@@ -98,6 +154,9 @@ pub struct DynamicPage {
     /// The inspection load (CSP, axe, health) succeeded.
     #[serde(default)]
     pub inspected: bool,
+    /// What was clicked on the page, and what was left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactions: Option<PageInteractions>,
     pub errors: Vec<String>,
 }
 
@@ -150,6 +209,8 @@ pub struct DynamicReport {
     pub modules: Vec<String>,
     pub browser: String,
     pub summary: DynamicSummary,
+    #[serde(default)]
+    pub selection: SelectionSummary,
     pub pages: Vec<DynamicPage>,
     pub inventory: Vec<InventoryEntry>,
     pub findings: Vec<Finding>,

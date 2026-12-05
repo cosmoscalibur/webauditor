@@ -150,13 +150,39 @@ axe.run(document, { resultTypes: ['violations', 'incomplete', 'passes', 'inappli
 )
 "#;
 
+/// Limits of the click probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeConfig {
+    pub max_clicks: usize,
+    /// Case-insensitive substrings, or `regex:<re>`, matched against a control's
+    /// text, id, classes, selector and link; matching controls are not clicked.
+    pub exclude: Vec<String>,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        ProbeConfig {
+            max_clicks: 25,
+            exclude: Vec::new(),
+        }
+    }
+}
+
 /// Clicks a bounded number of safe-looking controls and reports the script
-/// errors each click raised. Side effects are blocked while it runs.
-pub const PROBE: &str = r#"
+/// errors each click raised, and what it left alone. Side effects are blocked.
+pub fn probe_script(cfg: &ProbeConfig) -> String {
+    let config = serde_json::json!({ "max": cfg.max_clicks, "exclude": cfg.exclude });
+    PROBE.replacen("__CONFIG__", &config.to_string(), 1)
+}
+
+const PROBE: &str = r#"
 (async () => {
+  const CFG = __CONFIG__;
   const a = window.__auditor;
-  if (!a) return JSON.stringify({ clicked: 0, results: [], skipped: 0, unavailable: true });
+  if (!a) return JSON.stringify({ clicked: 0, results: [], skipped: [], blocked: 0 });
   const danger = /(log ?out|sign ?out|cerrar sesi|salir|delete|eliminar|borrar|remove|quitar|pagar|\bpay\b|comprar|\bbuy\b|checkout|submit|enviar|download|descargar|unsubscribe|cancel|compartir|\bshare\b)/i;
+  const excluded = CFG.exclude.map((e) => (e.startsWith('regex:') ? new RegExp(e.slice(6), 'i') : e.toLowerCase()));
+  const isExcluded = (hay) => excluded.some((e) => (typeof e === 'string' ? hay.toLowerCase().includes(e) : e.test(hay)));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // Nothing may leave the page while the controls are exercised.
   const blocked = [];
@@ -192,8 +218,8 @@ pub const PROBE: &str = r#"
     return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
   };
   const label = (el) => (el.getAttribute('aria-label') || el.textContent || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-  const seen = new Set(), picked = [];
-  let skipped = 0;
+  const seen = new Set(), picked = [], skipped = [];
+  const skip = (el, text, reason) => { if (skipped.length < 40) skipped.push({ selector: describe(el), text, reason }); };
   for (const el of document.querySelectorAll('body *')) {
     const tag = el.tagName.toLowerCase();
     if (['script', 'style', 'svg', 'path', 'input', 'select', 'textarea', 'option', 'form', 'iframe'].includes(tag)) continue;
@@ -214,9 +240,11 @@ pub const PROBE: &str = r#"
     const fingerprint = describe(el) + '|' + text.slice(0, 30);
     if (seen.has(fingerprint)) continue;
     seen.add(fingerprint);
-    if (danger.test(text + ' ' + el.id + ' ' + el.className + ' ' + (el.getAttribute('href') || ''))) { skipped++; continue; }
+    const hay = [text, el.id, el.className, describe(el), el.getAttribute('href') || ''].join(' ');
+    if (danger.test(hay)) { skip(el, text, 'destructive'); continue; }
+    if (isExcluded(hay)) { skip(el, text, 'excluded'); continue; }
+    if (picked.length >= CFG.max) { skip(el, text, 'limit'); continue; }
     picked.push([el, text]);
-    if (picked.length >= 25) break;
   }
   const results = [];
   for (const [el, text] of picked) {

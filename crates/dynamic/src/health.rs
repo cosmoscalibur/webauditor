@@ -268,45 +268,6 @@ pub fn findings(url: &str, c: &PageCapture) -> Vec<Finding> {
         }
     }
 
-    // Controls that throw when clicked.
-    if let Some(results) = c.probe.as_ref().and_then(|p| p["results"].as_array()) {
-        let bad: Vec<&Value> = results
-            .iter()
-            .filter(|r| r["errors"].as_array().is_some_and(|e| !e.is_empty()))
-            .collect();
-        if !bad.is_empty() {
-            let first = &bad[0];
-            out.push(finding(
-                "runtime-click-error",
-                Severity::High,
-                url,
-                format!(
-                    "{} control(s) throw an error when clicked, for example \"{}\": {}",
-                    bad.len(),
-                    first["text"].as_str().unwrap_or(first["selector"].as_str().unwrap_or("")),
-                    first["errors"][0]["message"].as_str().unwrap_or("").chars().take(120).collect::<String>()
-                ),
-                Some("Reproduce the click with the console open and fix the handler; it likely assumes an element that is not there.".into()),
-                bad.iter()
-                    .take(MAX_OCCURRENCES)
-                    .map(|r| {
-                        occ(
-                            url,
-                            r["selector"].as_str().unwrap_or("control"),
-                            r["errors"][0]["line"].as_u64().filter(|l| *l > 0),
-                            format!(
-                                "{} — {}",
-                                r["text"].as_str().unwrap_or(""),
-                                r["errors"][0]["message"].as_str().unwrap_or("")
-                            ),
-                        )
-                    })
-                    .collect(),
-                json!({ "engine": "browser", "clicked": c.probe.as_ref().map(|p| p["clicked"].clone()), "failing": bad.len() }),
-            ));
-        }
-    }
-
     // The browser's own issues.
     let mut mixed: Vec<(String, bool)> = Vec::new();
     let mut deprecations: Vec<String> = Vec::new();
@@ -381,6 +342,50 @@ pub fn findings(url: &str, c: &PageCapture) -> Vec<Finding> {
             json!({ "engine": "browser", "features": deprecations }),
         ));
     }
+    out
+}
+
+/// Controls that throw when clicked, from the click probe.
+pub fn click_findings(url: &str, c: &PageCapture) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if let Some(results) = c.probe.as_ref().and_then(|p| p["results"].as_array()) {
+        let bad: Vec<&Value> = results
+            .iter()
+            .filter(|r| r["errors"].as_array().is_some_and(|e| !e.is_empty()))
+            .collect();
+        if !bad.is_empty() {
+            let first = &bad[0];
+            out.push(finding(
+                "runtime-click-error",
+                Severity::High,
+                url,
+                format!(
+                    "{} control(s) throw an error when clicked, for example \"{}\": {}",
+                    bad.len(),
+                    first["text"].as_str().unwrap_or(first["selector"].as_str().unwrap_or("")),
+                    first["errors"][0]["message"].as_str().unwrap_or("").chars().take(120).collect::<String>()
+                ),
+                Some("Reproduce the click with the console open and fix the handler; it likely assumes an element that is not there.".into()),
+                bad.iter()
+                    .take(MAX_OCCURRENCES)
+                    .map(|r| {
+                        occ(
+                            url,
+                            r["selector"].as_str().unwrap_or("control"),
+                            r["errors"][0]["line"].as_u64().filter(|l| *l > 0),
+                            format!(
+                                "{} — {}",
+                                r["text"].as_str().unwrap_or(""),
+                                r["errors"][0]["message"].as_str().unwrap_or("")
+                            ),
+                        )
+                    })
+                    .collect(),
+                json!({ "engine": "browser", "clicked": c.probe.as_ref().map(|p| p["clicked"].clone()), "failing": bad.len() }),
+            ));
+        }
+    }
+
     out
 }
 
@@ -476,7 +481,7 @@ mod tests {
             ]})),
             ..Default::default()
         };
-        let f = findings("https://s.example/", &c);
+        let f = click_findings("https://s.example/", &c);
         assert_eq!(f.len(), 1);
         assert_eq!(
             (f[0].rule_id.as_str(), f[0].severity),

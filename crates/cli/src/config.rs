@@ -25,6 +25,29 @@ pub struct Config {
     pub severity: BTreeMap<String, Severity>,
     #[serde(default)]
     pub run: RunCfg,
+    #[serde(default)]
+    pub select: SelectCfg,
+    #[serde(default)]
+    pub interact: InteractCfg,
+}
+
+/// Pages an audit must cover; the entries use the same syntax as `--allow`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectCfg {
+    #[serde(default)]
+    pub include: Vec<String>,
+    pub include_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractCfg {
+    pub max: Option<usize>,
+    /// Controls whose text, id, classes or link contain one of these (or match `regex:<re>`)
+    /// are not clicked.
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -63,6 +86,8 @@ pub struct RunCfg {
     pub ignore_robots: bool,
     pub budget: Option<u64>,
     pub cacert: Option<PathBuf>,
+    /// Directory that keeps one JSON file per run (see docs/HISTORY.md).
+    pub history: Option<PathBuf>,
     /// Chromium, Chrome or Edge for the recheck of `uncertain` links.
     pub browser_path: Option<PathBuf>,
     /// Extra browser command-line flags (e.g. for TLS-inspecting environments).
@@ -142,6 +167,40 @@ pub fn build_lists(
         }
     }
     Lists::from_raw(&allow, &deny)
+}
+
+/// `--include` values, the config's `[select]` and the include file, as one set of patterns.
+pub fn build_include(
+    loaded: &Loaded,
+    cli: &[String],
+    cli_file: Option<&Path>,
+    origins: &[Url],
+) -> Result<auditor_policy::Include, String> {
+    let cfg = &loaded.config.select;
+    let mut lines: Vec<String> = cfg.include.clone();
+    lines.extend(cli.iter().cloned());
+    let files = cfg
+        .include_file
+        .iter()
+        .map(|f| resolve(&loaded.base, f))
+        .chain(cli_file.map(Path::to_path_buf));
+    for path in files {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        lines.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string),
+        );
+    }
+    let scope = auditor_policy::Scope::new(
+        origins
+            .iter()
+            .filter_map(|u| auditor_policy::normalize(u.as_str()))
+            .collect(),
+    );
+    auditor_policy::Include::from_shorthand(&lines, scope)
 }
 
 pub fn parse_http_url(raw: &str, what: &str) -> Result<Url, String> {

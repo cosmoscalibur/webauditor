@@ -217,6 +217,79 @@ impl Policy {
     }
 }
 
+/// Pages an audit is asked to cover: the entries of `--include`, same syntax as the lists.
+#[derive(Debug, Default)]
+pub struct Include {
+    entries: Vec<Entry>,
+    scope: Scope,
+}
+
+fn has_glob_chars(s: &str) -> bool {
+    s.contains(['*', '?', '[', '{'])
+}
+
+impl Include {
+    pub fn from_raw(raw: &[RawEntry], scope: Scope) -> Result<Include, String> {
+        let entries = raw
+            .iter()
+            .map(|r| {
+                if r.severity.is_some() {
+                    return Err(format!("`severity` is not valid in include entries: {r:?}"));
+                }
+                Entry::from_raw(r)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Include { entries, scope })
+    }
+
+    pub fn from_shorthand(lines: &[String], scope: Scope) -> Result<Include, String> {
+        let raw: Vec<RawEntry> = lines
+            .iter()
+            .map(|l| parse_shorthand(l).ok_or_else(|| format!("empty include pattern `{l}`")))
+            .collect::<Result<_, _>>()?;
+        Include::from_raw(&raw, scope)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.label.clone()).collect()
+    }
+
+    pub fn matches(&self, url: &Url) -> bool {
+        self.entries.iter().any(|e| e.matches(url, &self.scope))
+    }
+
+    /// Entries that match none of `urls`.
+    pub fn unmatched(&self, urls: &[Url]) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| !urls.iter().any(|u| e.matches(u, &self.scope)))
+            .map(|e| e.label.clone())
+            .collect()
+    }
+
+    /// Entries that name one page exactly (a URL, or a path under a scope origin): they
+    /// are audited even when no sitemap lists them.
+    pub fn literal_urls(&self) -> Vec<Url> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            if let Some(u) = e.label.strip_prefix("url=").filter(|u| !has_glob_chars(u)) {
+                out.extend(normalize(u));
+            } else if let Some(p) = e.label.strip_prefix("path=").filter(|p| !has_glob_chars(p)) {
+                for origin in self.scope.origins() {
+                    out.extend(origin.join(p).ok().and_then(|u| normalize(u.as_str())));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 /// Parses the shorthand used by `--allow`/`--deny` and by list files:
 /// `https://x/**` is a url glob, `/draft/**` a path glob, `regex:<re>` a
 /// regex, anything else a host. A trailing ` # text` becomes the reason.
@@ -248,6 +321,60 @@ pub fn parse_shorthand(line: &str) -> Option<RawEntry> {
 /// One entry per line, `#` comments.
 pub fn parse_list_file(text: &str) -> Vec<RawEntry> {
     text.lines().filter_map(parse_shorthand).collect()
+}
+
+#[cfg(test)]
+mod include_tests {
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope::new(vec![normalize("https://a.example/").unwrap()])
+    }
+
+    #[test]
+    fn include_matches_paths_urls_and_regexes() {
+        let inc = Include::from_shorthand(
+            &[
+                "/blog/**".into(),
+                "https://a.example/pricing".into(),
+                "regex:/guia-\\d+$".into(),
+            ],
+            scope(),
+        )
+        .unwrap();
+        let u = |s: &str| normalize(s).unwrap();
+        assert!(inc.matches(&u("https://a.example/blog/x/y")));
+        assert!(inc.matches(&u("https://a.example/pricing")));
+        assert!(inc.matches(&u("https://a.example/guia-12")));
+        assert!(!inc.matches(&u("https://a.example/other")));
+        assert!(!inc.matches(&u("https://elsewhere.example/blog/x")));
+        assert_eq!(
+            inc.unmatched(&[u("https://a.example/blog/x")]),
+            vec![
+                "url=https://a.example/pricing".to_string(),
+                "regex=/guia-\\d+$".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn literal_entries_become_urls_and_globs_do_not() {
+        let inc = Include::from_shorthand(
+            &[
+                "/pricing".into(),
+                "/blog/**".into(),
+                "https://a.example/about".into(),
+            ],
+            scope(),
+        )
+        .unwrap();
+        let urls: Vec<String> = inc.literal_urls().iter().map(Url::to_string).collect();
+        assert_eq!(
+            urls,
+            vec!["https://a.example/about", "https://a.example/pricing"]
+        );
+        assert!(Include::default().is_empty());
+    }
 }
 
 #[cfg(test)]

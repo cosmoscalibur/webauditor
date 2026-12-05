@@ -112,10 +112,14 @@ fn by_rule<'a>(r: &'a DynamicReport, rule: &str) -> Vec<&'a Finding> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audits_sampled_pages_with_all_modules() {
     let base = serve().await;
-    let Some(cfg) = config(&base) else { return };
+    let Some(mut cfg) = config(&base) else { return };
+    cfg.seed = Some(1);
     let report = run(cfg).await.unwrap();
 
-    assert_eq!(report.modules, vec!["perf", "csp", "a11y", "health"]);
+    assert_eq!(
+        report.modules,
+        vec!["perf", "csp", "a11y", "health", "interact"]
+    );
     assert!(report.browser.contains("Chrome"), "{}", report.browser);
 
     // Strata: blog posts share a template; the shop page is another; /gone is a 404.
@@ -136,7 +140,7 @@ async fn audits_sampled_pages_with_all_modules() {
             .map(|p| (&p.url, &p.selected_as))
             .collect::<Vec<_>>()
     );
-    assert_eq!(blog.iter().filter(|p| p.selected_as == "sample").count(), 3);
+    assert_eq!(blog.iter().filter(|p| p.selected_as == "random").count(), 3);
     assert_eq!(
         blog.iter().filter(|p| p.selected_as == "expanded").count(),
         1
@@ -233,6 +237,7 @@ async fn modules_can_be_selected_and_a_candidate_policy_is_evaluated() {
     cfg.perf = false;
     cfg.a11y = false;
     cfg.health = false;
+    cfg.interact = false;
     cfg.candidate_csp = Some("script-src 'none'".into());
     let report = run(cfg).await.unwrap();
     assert_eq!(report.modules, vec!["csp"]);
@@ -260,6 +265,7 @@ async fn health_reports_script_errors_and_failed_subresources() {
     cfg.perf = false;
     cfg.csp = false;
     cfg.a11y = false;
+    cfg.interact = false;
     let report = run(cfg).await.unwrap();
     assert_eq!(report.modules, vec!["health"]);
     assert_eq!(report.summary.pages_captured, 1);
@@ -281,4 +287,53 @@ async fn health_reports_script_errors_and_failed_subresources() {
             .unwrap()
             .contains("/missing.js")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn earlier_failures_are_retested_and_include_targets_pages() {
+    let base = serve().await;
+    let Some(mut cfg) = config(&base) else { return };
+    cfg.perf = false;
+    cfg.csp = false;
+    cfg.a11y = false;
+    cfg.health = false;
+    cfg.interact = false;
+    cfg.seed = Some(5);
+    // /blog/d failed before and is still carried: the sample takes it first.
+    cfg.memory.carried = vec![auditor_dynamic::sampling::CarriedPage {
+        url: base.join("/blog/d").unwrap().to_string(),
+        severity: Severity::High,
+        failing_runs: 2,
+    }];
+    let report = run(cfg).await.unwrap();
+    let d = report
+        .pages
+        .iter()
+        .find(|p| p.url.ends_with("/blog/d"))
+        .expect("the carried page was audited");
+    assert_eq!(d.selected_as, "failed");
+    assert_eq!(report.selection.seed, 5);
+    assert_eq!(report.selection.failed, 1);
+    assert!(report.selection.random >= 1);
+
+    // A targeted audit: only what the include pattern matches, plus an unmatched pattern reported.
+    let Some(mut cfg) = config(&base) else { return };
+    cfg.perf = false;
+    cfg.csp = false;
+    cfg.a11y = false;
+    cfg.health = false;
+    cfg.interact = false;
+    cfg.sample = SampleMode::None;
+    cfg.include = auditor_policy::Include::from_shorthand(
+        &["/shop/**".to_string(), "/nope/**".to_string()],
+        auditor_policy::Scope::new(vec![auditor_policy::normalize(base.as_str()).unwrap()]),
+    )
+    .unwrap();
+    let report = run(cfg).await.unwrap();
+    let urls: Vec<&str> = report.pages.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    assert!(urls[0].ends_with("/shop/x"));
+    assert_eq!(report.pages[0].selected_as, "mandatory");
+    assert_eq!(report.selection.unmatched_include, vec!["path=/nope/**"]);
+    assert!(by_rule(&report, "include-unmatched").len() == 1);
 }

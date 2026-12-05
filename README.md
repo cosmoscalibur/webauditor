@@ -54,6 +54,14 @@ auditor static --scope https://example.org --sitemap https://example.org/sitemap
 auditor static --scope https://example.org --url https://example.org/ --only inventory --csp-file candidate-policy.txt
 auditor static --scope https://example.org --sitemap https://example.org/sitemap.xml --cache .auditor-cache   # unchanged pages are not downloaded again
 
+# Specific pages, static and dynamic (patterns use the allow/deny syntax; sample defaults to none)
+auditor static  --scope https://example.org --sitemap https://example.org/sitemap.xml --include '/pricing' --include '/blog/**'
+auditor dynamic --sitemap https://example.org/sitemap.xml --include '/pricing' --include '/blog/**'
+
+# Keep a record of every run; the next dynamic run retests earlier failures first and fills the rest at random
+auditor dynamic --sitemap https://example.org/sitemap.xml --history .auditor-history          # --seed N repeats the random part
+auditor dynamic --url https://example.org/ --interact-exclude 'regex:^(buy|checkout)' --interact-max 15
+
 # One standard report from the JSON files above: root causes, priorities, charts
 auditor report -i links.json -i static.json -i dynamic.json --title "Example" -o report.html
 auditor report -i static.json --format md -o report.md --baseline previous-static.json
