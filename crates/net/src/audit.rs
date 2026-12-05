@@ -32,6 +32,7 @@ use crate::{
 const ROBOTS_AGENT: &str = "webauditor";
 const MAX_SITEMAP_DEPTH: usize = 3;
 const LONG_CHAIN: usize = 3;
+const MAX_GROUPED_OCCURRENCES: usize = 50;
 
 /// Links that are not requests to a server but are rewritten by scripts in the
 /// browser, so a plain request would report a false 404.
@@ -642,12 +643,22 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
             json!({ "scheme": scheme }),
         ));
     }
+    // URLs not requested because their host had already answered `uncertain`
+    // repeatedly are reported once per host, not once per URL.
+    let mut unverified: BTreeMap<String, (Vec<String>, Vec<Occurrence>)> = BTreeMap::new();
     for (key, entry) in &col.entries {
         let Some(rec) = records.get(key) else {
             continue;
         };
         let occs = occurrences_of(&entry.refs);
         static_findings(&policy, entry, key, &occs, &mut findings);
+        if rec.verdict == Verdict::Uncertain && rec.subtype.as_deref() == Some("host-circuit-open")
+        {
+            let (urls, host_occs) = unverified.entry(host_key(&entry.url)).or_default();
+            urls.push(key.clone());
+            host_occs.extend(occs);
+            continue;
+        }
         match rec.verdict {
             Verdict::Denied => {
                 if let Some((label, reason, sev)) = denied.get(key) {
@@ -718,6 +729,25 @@ pub async fn run(cfg: AuditConfig, rechecker: &dyn Rechecker) -> Result<Report, 
             Verdict::Ok | Verdict::Skipped => {}
         }
         redirect_findings(rec, &occs, &mut findings);
+    }
+    for (host, (urls, mut occs)) in unverified {
+        let count = urls.len();
+        occs.truncate(MAX_GROUPED_OCCURRENCES);
+        let bare_host = host.split(':').next().unwrap_or(&host).to_string();
+        findings.push(finding(
+            "host-unverified",
+            Severity::Info,
+            &host,
+            format!(
+                "{count} URLs on {host} were not requested: the host answered `uncertain` {} times in a row",
+                cfg.verifier.circuit_threshold
+            ),
+            Some(format!(
+                "If the host works in a browser, add it to the allow list:\n[[lists.allow]]\nhost = \"{bare_host}\"\nreason = \"rejects automated requests\""
+            )),
+            occs,
+            json!({ "urls": count, "examples": urls.iter().take(10).collect::<Vec<_>>() }),
+        ));
     }
     for (probe, rec) in plain_http {
         findings.push(finding(

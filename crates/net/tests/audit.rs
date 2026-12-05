@@ -199,6 +199,32 @@ async fn deny_host_matches_references_in_pages() {
 }
 
 #[tokio::test]
+async fn urls_skipped_by_the_circuit_breaker_are_reported_once_per_host() {
+    let s = setup().await;
+    let mut cfg = config(&s, &[], &[]);
+    cfg.concurrency = 1; // deterministic order: /forbidden, /missing, /ok
+    cfg.verifier.circuit_threshold = 1;
+    let report = audit(cfg).await;
+    let grouped = by_rule(&report, "host-unverified");
+    assert_eq!(grouped.len(), 1, "{:#?}", report.findings);
+    assert_eq!(grouped[0].evidence["urls"], 2);
+    assert!(
+        grouped[0]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("host = \"localhost\"")
+    );
+    // The URL that really answered `uncertain` keeps its own finding.
+    assert_eq!(by_rule(&report, "uncertain-link").len(), 1);
+    assert!(
+        by_rule(&report, "broken-link")
+            .iter()
+            .all(|f| !f.url.starts_with(&s.ext_base))
+    );
+}
+
+#[tokio::test]
 async fn deny_wins_over_allow() {
     let s = setup().await;
     let report = audit(config(&s, &[host("localhost")], &[host("localhost")])).await;

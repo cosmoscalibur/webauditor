@@ -29,6 +29,12 @@ pub const RULES: &[Rule] = &[
         explanation: "Statuses such as 401, 403, 405, 429, 503 or 999, timeouts and resolver failures on external hosts may come from antibot or antiscraping protection or from a real failure. Check the link once in a browser; if it works, add its host or URL to the allow list (the finding contains a ready-to-paste entry) so it is not requested again. A sample of these links is rechecked in a real browser when a browser backend is available.",
     },
     Rule {
+        id: "host-unverified",
+        severity: Severity::Info,
+        summary: "Many URLs of one host were not requested because the host kept answering `uncertain`.",
+        explanation: "After five consecutive `uncertain` answers from an external host the auditor stops requesting it for the rest of the run, so as not to hammer a host that rejects it. The remaining URLs of that host are listed in one finding instead of one per URL; every URL keeps its own record in `links` with subtype `host-circuit-open`. If the host works in a browser, add it to the allow list.",
+    },
+    Rule {
         id: "http-outdated",
         severity: Severity::Warning,
         summary: "An `http://` link fails, but the same URL over `https://` works.",

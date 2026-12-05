@@ -296,14 +296,15 @@ Verified (web search, this session): rustenium is MIT and covers BiDi + CDP for 
 
 ## 13. Implementation status
 
-Implemented (workspace in `crates/`, 77 tests):
+Implemented (workspace in `crates/`, 78 tests):
 
 - `model`: `Finding`, `Severity` (info < low < warning < high < error), `LinkRecord`, versioned JSON `Report`, rule documentation (`auditor explain`).
 - `policy`: URL normalization, allow/deny matchers (`host`, `url`, `path`, `regex`), scope, list files and shorthand.
 - `html`: tokenizer-based reference extraction with line, zone, section and link text; reference resolution (`<base>`, relative, protocol-relative).
 - `net`: HTTP client (rustls + ring, bundled web PKI roots plus `--cacert`), verification pipeline of 6.4 (HEAD→GET fallback, retries, manual redirects, per-host gate, circuit breaker, request budget), TLS error classification, `http-outdated`, `insecure-link`, `scheme-mismatch`, `scope-plain-http`, sitemap and sitemapindex parsing, `robots.txt` for scope pages, deterministic 10% recheck selection and the `Rechecker` trait.
 - `cli`: `auditor links`, `auditor lists check`, `auditor explain`, `auditor.toml`, `--fail-on` exit code, per-rule severity overrides.
-- Progress lines on stderr; page bodies are not retained (references are extracted as each page arrives), which kept a 1,840-page sitemap at under 50 MB of memory instead of about 700 MB.
+- Progress lines on stderr; page bodies are not retained (references are extracted as each page arrives). Sampled resident memory on a sitemap of roughly two thousand pages: 715 MB and growing before the change, 46 to 112 MB at comparable points after it (not a measured peak).
+- `host-unverified`: URLs skipped by the circuit breaker are reported once per host instead of once per URL.
 - Found by running it on two real sites: `<link rel="preconnect">` hints are not references, and the Cloudflare `/cdn-cgi/l/email-protection` link is skipped (both caused hundreds of false `broken-link` findings).
 
 Not implemented yet:
